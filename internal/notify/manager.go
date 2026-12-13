@@ -12,6 +12,17 @@ import (
 	"github.com/raminfathi/sentrygo/internal/core"
 )
 
+// BotActions bridges bot buttons/commands to system actions without circular imports.
+type BotActions struct {
+	OnDemandVideo  func(chatID int64)
+	OnDemandSnap   func(chatID int64)
+	OnSysInfo      func() string
+	OnSetLightMode func(mode string) (string, error)
+	OnGetLightMode func() string
+	OnRestartApp   func()
+	OnRebootHost   func() error
+}
+
 type Manager struct {
 	State    *core.SystemState
 	Alarm    *core.AlarmService
@@ -23,7 +34,6 @@ type Manager struct {
 	lastAlert time.Time
 	mu        sync.Mutex
 
-	// Night guard interactive confirmation state
 	nightMu       sync.Mutex
 	nightPending  bool
 	nightCancel   context.CancelFunc
@@ -51,7 +61,6 @@ func NewManager(
 	}
 }
 
-// BroadcastText sends a status/notification text to both Telegram and Bale without blocking.
 func (m *Manager) BroadcastText(text string) {
 	if m.Telegram != nil {
 		go m.Telegram.SendText(text)
@@ -61,15 +70,17 @@ func (m *Manager) BroadcastText(text string) {
 	}
 }
 
-// SendStartupNotifications respects STARTUP_BOT_NOTIFY and STARTUP_SMS_ENABLED.
-func (m *Manager) SendStartupNotifications() {
+// SendStartupNotifications respects STARTUP_BOT_NOTIFY and STARTUP_SMS_ENABLED, and appends power-outage info if any.
+func (m *Manager) SendStartupNotifications(outageReport string) {
 	botEnabled := strings.ToLower(strings.TrimSpace(os.Getenv("STARTUP_BOT_NOTIFY")))
 	if botEnabled != "false" && botEnabled != "0" {
 		msg := strings.TrimSpace(os.Getenv("STARTUP_MESSAGE"))
 		if msg == "" {
 			msg = "✅ سیستم امنیتی SentryGo با موفقیت روشن شد و در حال پایش است."
 		}
-		// Give bots a few seconds to connect on startup before sending startup message
+		if outageReport != "" {
+			msg += "\n\n" + outageReport
+		}
 		go func() {
 			for i := 0; i < 15; i++ {
 				tgReady := m.Telegram == nil || m.Telegram.IsConnected()
@@ -163,7 +174,6 @@ func (m *Manager) ToggleSilentDetection(actor string) bool {
 	return newVal
 }
 
-// DispatchPhotoAlert queues photos safely to BOTH Telegram and Bale without race conditions or premature file deletion.
 func (m *Manager) DispatchPhotoAlert(imagePaths []string, caption string, bypassCooldown bool) {
 	if len(imagePaths) == 0 {
 		return
@@ -183,7 +193,6 @@ func (m *Manager) DispatchPhotoAlert(imagePaths []string, caption string, bypass
 		m.mu.Unlock()
 	}
 
-	// Queue copies to both bots (neither bot deletes the files!)
 	if m.Telegram != nil {
 		m.Telegram.QueuePhotos(imagePaths, caption)
 	}
@@ -191,7 +200,6 @@ func (m *Manager) DispatchPhotoAlert(imagePaths []string, caption string, bypass
 		m.Bale.QueuePhotos(imagePaths, caption)
 	}
 
-	// Centralized safe cleanup after 10 minutes
 	filesCopy := append([]string(nil), imagePaths...)
 	time.AfterFunc(10*time.Minute, func() {
 		for _, p := range filesCopy {
@@ -200,7 +208,6 @@ func (m *Manager) DispatchPhotoAlert(imagePaths []string, caption string, bypass
 	})
 }
 
-// DispatchVideoAlert sends video to both Telegram and Bale in parallel, then deletes the temp file once both finish.
 func (m *Manager) DispatchVideoAlert(videoPath string) {
 	if videoPath == "" {
 		return
@@ -231,7 +238,41 @@ func (m *Manager) DispatchVideoAlert(videoPath string) {
 	}()
 }
 
-// RequestNightConfirmation asks the user on Telegram/Bale if they are home; escalates automatically on timeout.
+// DispatchSoundAlert sends a recorded night loud-sound MP3 (and optional snapshot) to Telegram & Bale.
+// Note: audioPath is kept in archive/sounds/; only temp photoPath is deleted after sending.
+func (m *Manager) DispatchSoundAlert(audioPath, photoPath, caption string) {
+	go func() {
+		var wg sync.WaitGroup
+		if m.Telegram != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = m.Telegram.SendAudioAlert(audioPath, caption)
+				if photoPath != "" {
+					m.Telegram.QueuePhotos([]string{photoPath}, "📸 تصویر لحظه ثبت صدای شدید شبانه")
+				}
+			}()
+		}
+		if m.Bale != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = m.Bale.SendAudioAlert(audioPath, caption)
+				if photoPath != "" {
+					m.Bale.QueuePhotos([]string{photoPath}, "📸 تصویر لحظه ثبت صدای شدید شبانه")
+				}
+			}()
+		}
+		wg.Wait()
+
+		if photoPath != "" {
+			time.AfterFunc(5*time.Minute, func() {
+				_ = os.Remove(photoPath)
+			})
+		}
+	}()
+}
+
 func (m *Manager) RequestNightConfirmation(imagePath string, timeoutSec int, onEscalate func()) {
 	m.nightMu.Lock()
 	if m.nightPending {
@@ -257,7 +298,6 @@ func (m *Manager) RequestNightConfirmation(imagePath string, timeoutSec int, onE
 		go m.Bale.SendNightCheck(imagePath, caption)
 	}
 
-	// Clean up temp photo after 5 minutes
 	time.AfterFunc(5*time.Minute, func() {
 		_ = os.Remove(imagePath)
 	})
@@ -273,7 +313,6 @@ func (m *Manager) RequestNightConfirmation(imagePath string, timeoutSec int, onE
 		m.nightEscalate = nil
 		m.nightMu.Unlock()
 
-		// Only escalate if cancelled due to timeout (not manual response)
 		if stillPending && ctx.Err() == context.DeadlineExceeded {
 			log.Println("⏰ Night confirmation timed out! Escalating to FULL ALERT.")
 			m.BroadcastText("⏰ عدم پاسخ به تایید سنجی شبانه! فعال‌سازی هشدار کامل و ضبط ویدیو...")

@@ -78,7 +78,7 @@ func buildHTTPClient(proxyURL string) *http.Client {
 
 	return &http.Client{
 		Transport: transport,
-		Timeout:   75 * time.Second, // Prevents infinite hang while still allowing 60s long-polling
+		Timeout:   75 * time.Second,
 	}
 }
 
@@ -114,7 +114,7 @@ func (t *TelegramService) QueuePhotos(imagePaths []string, caption string) {
 	select {
 	case t.queue <- job:
 	default:
-		log.Println("⚠️ Telegram alert queue is full; dropping oldest-style overflow job.")
+		log.Println("⚠️ Telegram alert queue is full.")
 	}
 }
 
@@ -131,16 +131,15 @@ func (t *TelegramService) deliverJobPerChat(job photoJob) {
 
 	alertKeyboard := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🎥 دریافت فیلم لحظه‌ای", "status"),
-			tgbotapi.NewInlineKeyboardButtonData("🔊 پخش آژیر خطر", "play_alarm"),
+			tgbotapi.NewInlineKeyboardButtonData("📸 عکس فوری", "snap_now"),
+			tgbotapi.NewInlineKeyboardButtonData("🎥 فیلم لحظه‌ای", "status"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔊 پخش آژیر", "play_alarm"),
 			tgbotapi.NewInlineKeyboardButtonData("🔇 قطع آژیر", "stop_alarm"),
-			tgbotapi.NewInlineKeyboardButtonData("🟢 غیرفعال کردن", "disarm"),
 		),
 	)
 
-	// Send independently to each chatID with max 3 attempts so one bad chat never blocks or spams others
 	for _, chatID := range t.chatIDs {
 		for attempt := 1; attempt <= 3; attempt++ {
 			err := t.sendPhotosToChat(chatID, job.paths, job.caption, alertKeyboard)
@@ -190,6 +189,40 @@ func (t *TelegramService) sendPhotosToChat(chatID int64, imagePaths []string, ca
 	actionMsg.ReplyMarkup = keyboard
 	_, _ = bot.Send(actionMsg)
 	return nil
+}
+
+func (t *TelegramService) SendPhotoToUser(chatID int64, photoPath, caption string) error {
+	t.mu.RLock()
+	bot := t.bot
+	connected := t.isConnected
+	t.mu.RUnlock()
+	if !connected || bot == nil {
+		return fmt.Errorf("telegram not connected")
+	}
+	photo := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(photoPath))
+	photo.Caption = caption
+	_, err := bot.Send(photo)
+	return err
+}
+
+func (t *TelegramService) SendAudioAlert(audioPath, caption string) error {
+	t.mu.RLock()
+	bot := t.bot
+	connected := t.isConnected
+	t.mu.RUnlock()
+	if !connected || bot == nil {
+		return fmt.Errorf("telegram not connected")
+	}
+
+	var lastErr error
+	for _, chatID := range t.chatIDs {
+		audio := tgbotapi.NewAudio(chatID, tgbotapi.FilePath(audioPath))
+		audio.Caption = caption
+		if _, err := bot.Send(audio); err != nil {
+			lastErr = err
+		}
+	}
+	return lastErr
 }
 
 func (t *TelegramService) SendVideoAlert(videoPath string) error {
@@ -261,7 +294,7 @@ func (t *TelegramService) SendAlarmAlert(text string) {
 	kb := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("🔇 قطع کردن آژیر", "stop_alarm"),
-			tgbotapi.NewInlineKeyboardButtonData("🎥 دریافت فیلم زنده", "status"),
+			tgbotapi.NewInlineKeyboardButtonData("📸 عکس فوری", "snap_now"),
 		),
 	)
 
@@ -320,15 +353,19 @@ func (t *TelegramService) SendControlMenu() {
 			tgbotapi.NewInlineKeyboardButtonData("🟢 غیرفعال کردن (Disarm)", "disarm"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("❓ وضعیت سیستم", "check_state"),
-			tgbotapi.NewInlineKeyboardButtonData("🎥 فیلم زنده (۱۵ ثانیه)", "status"),
+			tgbotapi.NewInlineKeyboardButtonData("📸 عکس فوری", "snap_now"),
+			tgbotapi.NewInlineKeyboardButtonData("🎥 فیلم ۱۵ ثانیه‌ای", "status"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔦 کنترل نور دوربین", "light_menu"),
+			tgbotapi.NewInlineKeyboardButtonData("🖥 وضعیت سرور", "sysinfo"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("🔊 پخش آژیر", "play_alarm"),
 			tgbotapi.NewInlineKeyboardButtonData("🔇 قطع آژیر", "stop_alarm"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("⚙️ تنظیمات سریع (پیام شروع / بی‌صدا)", "quick_settings"),
+			tgbotapi.NewInlineKeyboardButtonData("⚙️ تنظیمات سریع و ری‌استارت", "quick_settings"),
 		),
 	)
 
@@ -338,6 +375,31 @@ func (t *TelegramService) SendControlMenu() {
 		msg.ReplyMarkup = keyboard
 		_, _ = bot.Send(msg)
 	}
+}
+
+func (t *TelegramService) sendLightMenu(chatID int64, currentMode string) {
+	t.mu.RLock()
+	bot := t.bot
+	t.mu.RUnlock()
+	if bot == nil {
+		return
+	}
+
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🤖 هوشمند (Smart)", "light_smart"),
+			tgbotapi.NewInlineKeyboardButtonData("💡 نور سفید (رنگی)", "light_white"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🌙 فقط مادون قرمز", "light_ir"),
+			tgbotapi.NewInlineKeyboardButtonData("⚫ خاموش کامل", "light_off"),
+		),
+	)
+
+	msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("🔦 <b>کنترل نور دوربین DS-2CD1323G2-LIU</b>\nحالت فعلی: <b>%s</b>\nحالت دلخواه را انتخاب کنید:", html.EscapeString(currentMode)))
+	msg.ParseMode = "HTML"
+	msg.ReplyMarkup = kb
+	_, _ = bot.Send(msg)
 }
 
 func (t *TelegramService) sendQuickSettingsMenu(chatID int64) {
@@ -369,15 +431,19 @@ func (t *TelegramService) sendQuickSettingsMenu(chatID int64) {
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s تشخیص بی‌صدا (Silent)", badge(silentOn)), "toggle_silent"),
 		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔄 ری‌استارت برنامه", "restart_app"),
+			tgbotapi.NewInlineKeyboardButtonData("💻 ری‌استارت کامپیوتر", "reboot_pc"),
+		),
 	)
 
-	msg := tgbotapi.NewMessage(chatID, "⚙️ <b>تنظیمات سریع</b>\nبرای تغییر هر گزینه کلیک کنید.\nبرای تغییر متن پیام شروع به کار دستور زیر را بفرستید:\n<code>/setstartupmsg متن دلخواه شما</code>")
+	msg := tgbotapi.NewMessage(chatID, "⚙️ <b>تنظیمات سریع و مدیریت سیستم</b>\nبرای تغییر متن پیام شروع به کار بفرستید:\n<code>/setstartupmsg متن دلخواه شما</code>")
 	msg.ParseMode = "HTML"
 	msg.ReplyMarkup = kb
 	_, _ = bot.Send(msg)
 }
 
-func (t *TelegramService) StartListening(manager *Manager, onDemand func(chatID int64)) {
+func (t *TelegramService) StartListening(manager *Manager, actions BotActions) {
 	for {
 		if t.IsConnected() {
 			break
@@ -409,7 +475,6 @@ func (t *TelegramService) StartListening(manager *Manager, onDemand func(chatID 
 			}
 			actor := userName + " (تلگرام)"
 
-			// Handle callbacks in goroutines so slow replies never freeze the update loop
 			go func() {
 				cbText := "انجام شد"
 				switch data {
@@ -419,23 +484,45 @@ func (t *TelegramService) StartListening(manager *Manager, onDemand func(chatID 
 				case "disarm":
 					manager.DisarmSystem(actor)
 					cbText = "سیستم غیرفعال شد 🟢"
-				case "check_state":
-					statusTxt := "🟢 غیرفعال (Disarmed)"
-					if manager.State.IsArmed() {
-						statusTxt = "🔴 فعال (Armed)"
+				case "snap_now":
+					cbText = "در حال دریافت عکس فوری..."
+					if actions.OnDemandSnap != nil {
+						go actions.OnDemandSnap(chatID)
 					}
-					alarmTxt := "خاموش"
-					if manager.Alarm != nil && manager.Alarm.IsPlaying() {
-						alarmTxt = "🔊 در حال پخش!"
-					}
-					actorName := html.EscapeString(manager.State.GetLastActor())
-					msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("📊 <b>وضعیت سیستم:</b> %s\n🔊 <b>آژیر:</b> %s\n👤 <b>آخرین تغییر:</b> %s", statusTxt, alarmTxt, actorName))
-					msg.ParseMode = "HTML"
-					_, _ = bot.Send(msg)
-					cbText = "وضعیت ارسال شد"
 				case "status":
 					cbText = "در حال ضبط ویدیو ۱۵ ثانیه‌ای..."
-					go onDemand(chatID)
+					if actions.OnDemandVideo != nil {
+						go actions.OnDemandVideo(chatID)
+					}
+				case "sysinfo", "check_state":
+					cbText = "گزارش ارسال شد"
+					if actions.OnSysInfo != nil {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, actions.OnSysInfo()))
+					}
+				case "light_menu":
+					cur := "نامشخص"
+					if actions.OnGetLightMode != nil {
+						cur = actions.OnGetLightMode()
+					}
+					t.sendLightMenu(chatID, cur)
+					cbText = "منوی نور دوربین باز شد"
+				case "light_smart", "light_white", "light_ir", "light_off":
+					modeMap := map[string]string{
+						"light_smart": "eventIntelligence",
+						"light_white": "colorVuWhiteLight",
+						"light_ir":    "irLight",
+						"light_off":   "close",
+					}
+					if actions.OnSetLightMode != nil {
+						label, err := actions.OnSetLightMode(modeMap[data])
+						if err != nil {
+							_, _ = bot.Send(tgbotapi.NewMessage(chatID, "❌ خطا در تغییر نور دوربین: "+err.Error()))
+							cbText = "خطا در تغییر نور"
+						} else {
+							manager.BroadcastText(fmt.Sprintf("🔦 نور دوربین توسط %s روی حالت «%s» تنظیم شد.", actor, label))
+							cbText = "نور تغییر کرد"
+						}
+					}
 				case "play_alarm":
 					manager.TriggerAlarm(actor)
 					cbText = "آژیر فعال شد 🔊"
@@ -448,15 +535,53 @@ func (t *TelegramService) StartListening(manager *Manager, onDemand func(chatID 
 				case "toggle_startup_sms":
 					manager.ToggleStartupSMS(actor)
 					t.sendQuickSettingsMenu(chatID)
-					cbText = "تغییر انجام شد"
 				case "toggle_startup_bot":
 					manager.ToggleStartupBot(actor)
 					t.sendQuickSettingsMenu(chatID)
-					cbText = "تغییر انجام شد"
 				case "toggle_silent":
 					manager.ToggleSilentDetection(actor)
 					t.sendQuickSettingsMenu(chatID)
-					cbText = "تغییر انجام شد"
+				case "restart_app":
+					kb := tgbotapi.NewInlineKeyboardMarkup(
+						tgbotapi.NewInlineKeyboardRow(
+							tgbotapi.NewInlineKeyboardButtonData("✅ بله، ری‌استارت برنامه", "confirm_restart_app"),
+							tgbotapi.NewInlineKeyboardButtonData("❌ انصراف", "cancel_action"),
+						),
+					)
+					m := tgbotapi.NewMessage(chatID, "⚠️ آیا از ری‌استارت کردن برنامه SentryGo مطمئن هستید؟")
+					m.ReplyMarkup = kb
+					_, _ = bot.Send(m)
+					cbText = "منتظر تایید شما"
+				case "confirm_restart_app":
+					cbText = "در حال ری‌استارت برنامه..."
+					manager.BroadcastText(fmt.Sprintf("🔄 برنامه SentryGo توسط %s در حال ری‌استارت شدن است...", actor))
+					if actions.OnRestartApp != nil {
+						go actions.OnRestartApp()
+					}
+				case "reboot_pc":
+					kb := tgbotapi.NewInlineKeyboardMarkup(
+						tgbotapi.NewInlineKeyboardRow(
+							tgbotapi.NewInlineKeyboardButtonData("✅ بله، ری‌استارت کامپیوتر مانجارو", "confirm_reboot_pc"),
+							tgbotapi.NewInlineKeyboardButtonData("❌ انصراف", "cancel_action"),
+						),
+					)
+					m := tgbotapi.NewMessage(chatID, "⚠️ هشدار: آیا از ری‌استارت کامل کامپیوتر مانجارو مطمئن هستید؟")
+					m.ReplyMarkup = kb
+					_, _ = bot.Send(m)
+					cbText = "منتظر تایید شما"
+				case "confirm_reboot_pc":
+					cbText = "فرمان ری‌استارت کامپیوتر صادر شد"
+					manager.BroadcastText(fmt.Sprintf("💻 کامپیوتر مانجارو توسط %s در حال ری‌استارت شدن است...", actor))
+					if actions.OnRebootHost != nil {
+						go func() {
+							if err := actions.OnRebootHost(); err != nil {
+								_, _ = bot.Send(tgbotapi.NewMessage(chatID, "❌ خطا در ری‌استارت کامپیوتر: "+err.Error()))
+							}
+						}()
+					}
+				case "cancel_action":
+					_, _ = bot.Send(tgbotapi.NewMessage(chatID, "عملیات لغو شد."))
+					cbText = "لغو شد"
 				case "night_confirm_home":
 					manager.ConfirmNightHome(actor)
 					cbText = "تایید حضور ثبت شد ✅"
@@ -482,6 +607,10 @@ func (t *TelegramService) StartListening(manager *Manager, onDemand func(chatID 
 				switch update.Message.Command() {
 				case "start", "menu":
 					go t.SendControlMenu()
+				case "sysinfo":
+					if actions.OnSysInfo != nil {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, actions.OnSysInfo()))
+					}
 				case "setpattern":
 					code := strings.TrimSpace(update.Message.CommandArguments())
 					if code == "" {

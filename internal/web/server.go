@@ -31,6 +31,8 @@ type Server struct {
 	mediaSvc  *media.Service
 	presence  *core.PresenceService
 	listener  *isapi.Listener
+	lightCtrl *isapi.LightController
+	soundMon  *core.SoundMonitor
 	startTime time.Time
 }
 
@@ -42,6 +44,8 @@ func NewServer(
 	mediaSvc *media.Service,
 	presence *core.PresenceService,
 	listener *isapi.Listener,
+	lightCtrl *isapi.LightController,
+	soundMon *core.SoundMonitor,
 ) *Server {
 	if port == "" {
 		port = ":8080"
@@ -57,6 +61,8 @@ func NewServer(
 		mediaSvc:  mediaSvc,
 		presence:  presence,
 		listener:  listener,
+		lightCtrl: lightCtrl,
+		soundMon:  soundMon,
 		startTime: time.Now(),
 	}
 }
@@ -72,12 +78,14 @@ func (s *Server) Start() {
 	mux.HandleFunc("/api/action/record", s.basicAuth(s.handleRecord))
 	mux.HandleFunc("/api/alarm/start", s.basicAuth(s.handleAlarmStart))
 	mux.HandleFunc("/api/alarm/stop", s.basicAuth(s.handleAlarmStop))
+	mux.HandleFunc("/api/light", s.basicAuth(s.handleLight))
 	mux.HandleFunc("/api/archive", s.basicAuth(s.handleArchive))
 	mux.HandleFunc("/api/settings", s.basicAuth(s.handleSettings))
 	mux.HandleFunc("/api/test/sms", s.basicAuth(s.handleTestSMS))
 	mux.HandleFunc("/api/test/notify", s.basicAuth(s.handleTestNotify))
 	mux.HandleFunc("/api/logs", s.basicAuth(s.handleLogs))
 	mux.HandleFunc("/api/restart", s.basicAuth(s.handleRestart))
+	mux.HandleFunc("/api/reboot", s.basicAuth(s.handleReboot))
 
 	archiveHandler := http.StripPrefix("/archive/", http.FileServer(http.Dir("archive")))
 	mux.HandleFunc("/archive/", s.basicAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -126,30 +134,95 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		anyoneHome, activeDevices = s.presence.IsAnyoneHome()
 	}
 
+	soundActive := false
+	soundDB := -90.0
+	if s.soundMon != nil {
+		soundActive = s.soundMon.IsActive()
+		soundDB = s.soundMon.GetCurrentDB()
+	}
+
 	diskPath := s.recPath
 	if _, err := os.Stat(diskPath); err != nil {
 		diskPath = "."
 	}
 	usedPct, freeGB, totalGB := core.GetDiskUsage(diskPath)
+	hostMetrics := core.GetHostMetrics()
 
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"armed":              s.state.IsArmed(),
-		"last_actor":         s.state.GetLastActor(),
-		"updated_at":         s.state.GetUpdatedAt().Format("2006-01-02 15:04:05"),
-		"camera_connected":   camConn,
-		"telegram_connected": tgConn,
-		"bale_connected":     baleConn,
-		"alarm_playing":      alarmPlaying,
-		"silent_detection":   strings.ToLower(strings.TrimSpace(os.Getenv("SILENT_DETECTION"))) == "true",
-		"night_enabled":      nightEnabled,
-		"night_active_now":   nightActiveNow,
-		"anyone_home":        anyoneHome,
-		"home_devices":       activeDevices,
-		"disk_used_percent":  fmt.Sprintf("%.1f", usedPct),
-		"disk_free_gb":       fmt.Sprintf("%.1f", freeGB),
-		"disk_total_gb":      fmt.Sprintf("%.1f", totalGB),
-		"uptime_seconds":     int64(time.Since(s.startTime).Seconds()),
+		"armed":                s.state.IsArmed(),
+		"last_actor":           s.state.GetLastActor(),
+		"updated_at":           s.state.GetUpdatedAt().Format("2006-01-02 15:04:05"),
+		"camera_connected":     camConn,
+		"telegram_connected":   tgConn,
+		"bale_connected":       baleConn,
+		"alarm_playing":        alarmPlaying,
+		"silent_detection":     strings.ToLower(strings.TrimSpace(os.Getenv("SILENT_DETECTION"))) == "true",
+		"night_enabled":        nightEnabled,
+		"night_active_now":     nightActiveNow,
+		"anyone_home":          anyoneHome,
+		"home_devices":         activeDevices,
+		"sound_monitor_active": soundActive,
+		"sound_db":             fmt.Sprintf("%.1f", soundDB),
+		"cpu_temp_c":           fmt.Sprintf("%.1f", hostMetrics.CPUTempC),
+		"ram_used_percent":     fmt.Sprintf("%.0f", hostMetrics.RAMUsedPct),
+		"disk_used_percent":    fmt.Sprintf("%.1f", usedPct),
+		"disk_free_gb":         fmt.Sprintf("%.1f", freeGB),
+		"disk_total_gb":        fmt.Sprintf("%.1f", totalGB),
+		"uptime_seconds":       int64(time.Since(s.startTime).Seconds()),
 	})
+}
+
+func (s *Server) handleLight(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if s.lightCtrl == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": "کنترلر نور فعال نیست"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+
+	if r.Method == http.MethodGet {
+		mode, err := s.lightCtrl.GetMode(ctx)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"status": "success",
+			"mode":   mode,
+			"label":  isapi.LightModeLabel(mode),
+		})
+		return
+	}
+
+	if r.Method == http.MethodPost {
+		var body struct {
+			Mode string `json:"mode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := s.lightCtrl.SetMode(ctx, body.Mode); err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": err.Error()})
+			return
+		}
+		label := isapi.LightModeLabel(body.Mode)
+		s.manager.BroadcastText(fmt.Sprintf("🔦 نور دوربین از داشبورد وب روی حالت «%s» تنظیم شد.", label))
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"status":  "success",
+			"mode":    body.Mode,
+			"label":   label,
+			"message": "حالت نور دوربین به «" + label + "» تغییر یافت",
+		})
+		return
+	}
+
+	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -191,7 +264,6 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	cameraUser := os.Getenv("CAMERA_USER")
 	cameraPass := url.QueryEscape(os.Getenv("CAMERA_PASS"))
 
-	// Default to Hikvision Sub-Stream (102) to save CPU/bandwidth & camera RTSP slots. Pass ?hq=1 for Main Stream (101).
 	channel := "102"
 	if r.URL.Query().Get("hq") == "1" {
 		channel = "101"
@@ -209,7 +281,6 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	fw := &flushWriter{w: w, f: flusher}
 
-	// Tied to r.Context() so FFmpeg is killed immediately when the user closes or leaves the tab!
 	cmd := exec.CommandContext(r.Context(), "ffmpeg",
 		"-hide_banner",
 		"-loglevel", "error",
@@ -311,7 +382,7 @@ type archiveItem struct {
 	URL      string `json:"url"`
 	RelPath  string `json:"rel_path"`
 	Type     string `json:"type"`
-	Category string `json:"category"` // manual | silent | records
+	Category string `json:"category"` // manual | silent | sounds | records
 	Date     string `json:"date"`
 	SizeKB   int64  `json:"size_kb"`
 	ModTime  int64  `json:"mod_time"`
@@ -325,13 +396,12 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	categoryFilter := r.URL.Query().Get("category") // "", "all", "manual", "silent", "records"
+	categoryFilter := r.URL.Query().Get("category") // "", "all", "manual", "silent", "sounds", "records"
 	dateFilter := strings.TrimSpace(r.URL.Query().Get("date"))
 
 	var items []archiveItem
 	cleanRecPath := filepath.Clean(s.recPath)
 
-	// 1. Scan archive/ (manual files + daily silent folders)
 	if entries, err := os.ReadDir("archive"); err == nil {
 		for _, e := range entries {
 			if !e.IsDir() {
@@ -363,9 +433,45 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			// Skip records subdir here (handled in step 2)
 			subFull := filepath.Clean(filepath.Join("archive", e.Name()))
 			if subFull == cleanRecPath || e.Name() == "records" {
+				continue
+			}
+
+			// Night loud sounds directory
+			if e.Name() == "sounds" {
+				if categoryFilter != "" && categoryFilter != "all" && categoryFilter != "sounds" {
+					continue
+				}
+				if subFiles, err := os.ReadDir(subFull); err == nil {
+					for _, sf := range subFiles {
+						if sf.IsDir() {
+							continue
+						}
+						info, err := sf.Info()
+						if err != nil {
+							continue
+						}
+						ftype := detectMediaType(sf.Name())
+						if ftype == "" {
+							continue
+						}
+						d := info.ModTime().Format("2006-01-02")
+						if dateFilter != "" && d != dateFilter {
+							continue
+						}
+						items = append(items, archiveItem{
+							Name:     sf.Name(),
+							URL:      "/archive/sounds/" + sf.Name(),
+							RelPath:  "archive/sounds/" + sf.Name(),
+							Type:     ftype,
+							Category: "sounds",
+							Date:     d,
+							SizeKB:   info.Size() / 1024,
+							ModTime:  info.ModTime().Unix(),
+						})
+					}
+				}
 				continue
 			}
 
@@ -405,7 +511,7 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2. Scan 24/7 continuous recordings folder
+	// 24/7 continuous recordings folder
 	if categoryFilter == "" || categoryFilter == "all" || categoryFilter == "records" {
 		if recFiles, err := os.ReadDir(s.recPath); err == nil {
 			for _, rf := range recFiles {
@@ -438,12 +544,10 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Sort newest first
 	sort.Slice(items, func(i, j int) bool {
 		return items[i].ModTime > items[j].ModTime
 	})
 
-	// Limit response to newest 120 items to keep browser fast
 	if len(items) > 120 {
 		items = items[:120]
 	}
@@ -494,6 +598,8 @@ func detectMediaType(name string) string {
 		return "video"
 	case strings.HasSuffix(lower, ".mkv"):
 		return "mkv"
+	case strings.HasSuffix(lower, ".mp3"), strings.HasSuffix(lower, ".ogg"), strings.HasSuffix(lower, ".wav"):
+		return "audio"
 	default:
 		return ""
 	}
@@ -504,13 +610,14 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 
 	keys := []string{
 		"CAMERA_IP", "CAMERA_USER", "CAMERA_PASS",
-		"RECORDING_PATH", "RETENTION_DAYS", "SILENT_DETECTION", "ALERT_COOLDOWN_SECONDS",
+		"RECORDING_PATH", "RETENTION_DAYS", "MIN_FREE_DISK_GB", "SILENT_DETECTION", "ALERT_COOLDOWN_SECONDS",
 		"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_PROXY",
 		"BALE_BOT_TOKEN", "BALE_CHAT_ID",
 		"SMS_ACCOUNTS", "SMS_PATTERN_CODE", "SMS_STARTUP_PATTERN",
 		"STARTUP_SMS_ENABLED", "STARTUP_BOT_NOTIFY", "STARTUP_MESSAGE",
 		"NIGHT_GUARD_ENABLED", "NIGHT_START", "NIGHT_END", "HOME_DEVICE_IPS",
 		"NIGHT_CONFIRM_SECONDS", "NIGHT_REQUIRE_CONFIRM",
+		"SOUND_DETECT_ENABLED", "SOUND_START", "SOUND_END", "SOUND_THRESHOLD_DB", "SOUND_CLIP_SECONDS",
 		"ALARM_SOUND_PATH", "AUTO_ALARM_ON_INTRUSION",
 		"DASHBOARD_USER",
 	}
@@ -531,7 +638,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Allowlist keys to prevent arbitrary env injection
 		allowed := make(map[string]bool, len(keys)+1)
 		for _, k := range keys {
 			allowed[k] = true
@@ -543,7 +649,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			if !allowed[k] {
 				continue
 			}
-			// Don't overwrite dashboard password if submitted blank
 			if k == "DASHBOARD_PASS" && strings.TrimSpace(v) == "" {
 				continue
 			}
@@ -556,7 +661,6 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Reload SMS accounts live
 		if s.manager.SMS != nil {
 			s.manager.SMS.ReloadFromEnv()
 		}
@@ -564,7 +668,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		log.Printf("⚙️ تنظیمات سیستم از داشبورد وب بروزرسانی شد (%d کلید).", len(cleanUpdates))
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"status":  "success",
-			"message": "تنظیمات با موفقیت در .env ذخیره شد. برای اعمال تغییرات دوربین/ربات‌ها ری‌استارت کنید.",
+			"message": "تنظیمات با موفقیت در .env ذخیره شد.",
 		})
 		return
 	}
@@ -621,14 +725,36 @@ func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "success", "message": "سیستم در حال ذخیره فایل ضبط و راه‌اندازی مجدد است..."})
 
 	go func() {
-		log.Println("🔄 درخواست ری‌استارت از داشبورد وب دریافت شد...")
+		log.Println("🔄 درخواست ری‌استارت برنامه از داشبورد وب دریافت شد...")
 		if s.manager.Alarm != nil {
 			s.manager.Alarm.Stop()
 		}
 		core.StopContinuousRecording()
 		time.Sleep(1 * time.Second)
-		// Non-zero exit ensures systemd Restart=on-failure / Restart=always and Docker restart cleanly
 		os.Exit(1)
+	}()
+}
+
+func (s *Server) handleReboot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	s.manager.BroadcastText("💻 فرمان ری‌استارت کامل کامپیوتر مانجارو از داشبورد وب صادر شد.")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "success", "message": "در حال بستن فایل ضبط و ری‌استارت کامل کامپیوتر مانجارو..."})
+
+	go func() {
+		log.Println("💻 درخواست ری‌استارت کامل کامپیوتر از داشبورد وب دریافت شد...")
+		if s.manager.Alarm != nil {
+			s.manager.Alarm.Stop()
+		}
+		core.StopContinuousRecording()
+		time.Sleep(1 * time.Second)
+		if err := core.RebootHost(); err != nil {
+			log.Printf("❌ خطا در ری‌استارت سیستم: %v", err)
+			s.manager.BroadcastText("❌ خطا در ری‌استارت کامپیوتر: " + err.Error())
+		}
 	}()
 }
 

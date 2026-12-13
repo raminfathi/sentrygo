@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,35 +23,34 @@ import (
 func main() {
 	core.SetupLogger()
 	log.Println("🛡 Starting SentryGo Security System...")
+	bootTime := time.Now()
+
+	// Check if there was a previous power outage before starting heartbeat
+	outageReport := core.CheckLastOutage()
+	if outageReport != "" {
+		log.Println(outageReport)
+	}
 
 	cfg := config.Load()
 
-	// Build main RTSP URL (with URL-encoded password)
 	encodedPass := url.QueryEscape(cfg.CameraPass)
-	rtspURL := fmt.Sprintf("rtsp://%s:%s@%s:554/Streaming/Channels/101",
-		cfg.CameraUser,
-		encodedPass,
-		cfg.CameraIP,
-	)
+	rtspMainURL := fmt.Sprintf("rtsp://%s:%s@%s:554/Streaming/Channels/101", cfg.CameraUser, encodedPass, cfg.CameraIP)
+	rtspSubURL := fmt.Sprintf("rtsp://%s:%s@%s:554/Streaming/Channels/102", cfg.CameraUser, encodedPass, cfg.CameraIP)
 
-	// Start 24/7 continuous recording (with AAC audio) and full auto-cleanup
-	core.StartContinuousRecording(rtspURL, cfg.RecordingPath)
-	core.StartAutoCleanup(cfg.RecordingPath, "archive", cfg.RetentionDays)
+	// Start 24/7 continuous recording (with AAC audio)
+	core.StartContinuousRecording(rtspMainURL, cfg.RecordingPath)
 
-	// Persistent system state (preserves Armed/Disarmed across restarts/power cuts)
+	// Persistent system state & host services
 	systemState := core.NewSystemState()
-
-	// Manjaro host audio alarm & Home Presence (Night Guard)
 	alarmService := core.NewAlarmService(cfg.AlarmSoundPath)
 	presenceService := core.NewPresenceService()
+	lightController := isapi.NewLightController(cfg.CameraIP, cfg.CameraUser, cfg.CameraPass)
 
-	// AI Face Detector
 	faceDetector, err := vision.NewFaceDetector("cascade/facefinder")
 	if err != nil {
 		log.Printf("⚠️ Face Detector failed to load (%v). Continuing without face verification.", err)
 	}
 
-	// Notification Services
 	var telegramService *notify.TelegramService
 	if cfg.TelegramBotToken != "" {
 		telegramService = notify.NewTelegramService(cfg.TelegramBotToken, cfg.TelegramProxy, cfg.TelegramChatIDs)
@@ -77,8 +77,13 @@ func main() {
 		alertCooldown,
 	)
 
-	// Send startup SMS / Bot messages if enabled
-	notifyManager.SendStartupNotifications()
+	// Start auto-cleanup + emergency disk quota protection (notifies Telegram/Bale if disk gets low)
+	core.StartAutoCleanup(cfg.RecordingPath, "archive", cfg.RetentionDays, func(msg string) {
+		notifyManager.BroadcastText(msg)
+	})
+
+	// Send startup notifications (includes power outage duration if any)
+	notifyManager.SendStartupNotifications(outageReport)
 
 	mediaService := media.NewService(cfg.CameraIP, cfg.CameraUser, cfg.CameraPass)
 
@@ -96,58 +101,167 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Start Wi-Fi Home Presence monitor
+	// Start heartbeat & Wi-Fi presence monitor
+	core.StartHeartbeat(ctx)
 	presenceService.StartMonitor(ctx)
 
-	// On-demand 15-second video+audio clip handlers for Telegram & Bale
-	onDemandTelegram := func(chatID int64) {
-		log.Printf("Telegram on-demand video requested by ChatID: %d", chatID)
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Println("Recovered in onDemandTelegram:", r)
-				}
-			}()
-			videoPath, err := media.RecordVideo(cfg.CameraIP, cfg.CameraUser, cfg.CameraPass, 15)
-			if err != nil {
-				log.Println("Error recording on-demand video:", err)
-				return
+	// Ultra-lightweight Night Loud Sound Monitor (uses Sub-Stream audio-only during night hours)
+	soundMonitor := core.NewSoundMonitor(rtspSubURL, func(db float64, clipPath string) {
+		snapPath := ""
+		snapCtx, snapCancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer snapCancel()
+		if imgs, err := mediaService.CaptureBurst(snapCtx, 1, 0); err == nil && len(imgs) > 0 {
+			snapPath = imgs[0]
+		}
+		caption := fmt.Sprintf("🔊 صدای شدید شبانه تشخیص داده شد!\n📊 شدت صدا: %.1f dB\n🕒 زمان: %s",
+			db, time.Now().Format("2006-01-02 15:04:05"))
+		notifyManager.DispatchSoundAlert(clipPath, snapPath, caption)
+	})
+	soundMonitor.Start(ctx)
+
+	// Shared Bot Actions (SysInfo, Light, Restart, Reboot)
+	buildSysInfo := func() string {
+		statusTxt := "🟢 غیرفعال (Disarmed)"
+		if systemState.IsArmed() {
+			statusTxt = "🔴 فعال (Armed)"
+		}
+		camTxt := "❌ قطع"
+		if listener.IsConnected() {
+			camTxt = "✅ متصل"
+		}
+		alarmTxt := "خاموش"
+		if alarmService.IsPlaying() {
+			alarmTxt = "🔊 در حال پخش!"
+		}
+		homeTxt := "نامشخص / تنظیم‌نشده"
+		if len(presenceService.GetConfiguredIPs()) > 0 {
+			if ok, ips := presenceService.IsAnyoneHome(); ok {
+				homeTxt = "✅ در خانه (" + strings.Join(ips, ", ") + ")"
+			} else {
+				homeTxt = "🚗 خارج از خانه"
 			}
-			defer os.Remove(videoPath)
-			if telegramService != nil {
-				_ = telegramService.SendVideoToUser(chatID, videoPath, true)
-			}
-		}()
+		}
+		soundTxt := "خاموش (خارج از بازه شب)"
+		if soundMonitor.IsActive() {
+			soundTxt = fmt.Sprintf("👂 فعال (سطح فعلی: %.1f dB)", soundMonitor.GetCurrentDB())
+		}
+
+		diskPath := cfg.RecordingPath
+		if _, err := os.Stat(diskPath); err != nil {
+			diskPath = "."
+		}
+		usedPct, freeGB, totalGB := core.GetDiskUsage(diskPath)
+		hm := core.GetHostMetrics()
+
+		uptime := time.Since(bootTime).Round(time.Minute)
+		hostLine := ""
+		if hm.RAMTotalMB > 0 {
+			hostLine = fmt.Sprintf("\n🌡 دمای CPU: %.1f°C\n🧠 رم مصرفی: %.0f%% (%d/%d MB)", hm.CPUTempC, hm.RAMUsedPct, hm.RAMUsedMB, hm.RAMTotalMB)
+		}
+
+		return fmt.Sprintf(
+			"🖥 گزارش سلامت سیستم SentryGo\n\n"+
+				"🛡 دزدگیر: %s\n"+
+				"👤 آخرین تغییر: %s\n"+
+				"📷 دوربین ISAPI: %s\n"+
+				"🔊 آژیر سیستم: %s\n"+
+				"🏠 حضور در خانه: %s\n"+
+				"👂 پایش صدای شب: %s\n"+
+				"💾 فضای دیسک: %.1f GB آزاد از %.1f GB (%.1f%% پر)%s\n"+
+				"⏱ آپتایم برنامه: %s",
+			statusTxt, systemState.GetLastActor(), camTxt, alarmTxt, homeTxt, soundTxt, freeGB, totalGB, usedPct, hostLine, uptime,
+		)
 	}
 
-	onDemandBale := func(chatID int64) {
-		log.Printf("Bale on-demand video requested by ChatID: %d", chatID)
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Println("Recovered in onDemandBale:", r)
-				}
-			}()
-			videoPath, err := media.RecordVideo(cfg.CameraIP, cfg.CameraUser, cfg.CameraPass, 15)
-			if err != nil {
-				log.Println("Error recording on-demand video:", err)
-				return
-			}
-			defer os.Remove(videoPath)
-			if baleService != nil {
-				_ = baleService.SendVideoToUser(chatID, videoPath, true)
-			}
-		}()
+	getLightLabel := func() string {
+		lCtx, lCancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer lCancel()
+		mode, err := lightController.GetMode(lCtx)
+		if err != nil {
+			return "خطا در خواندن (" + err.Error() + ")"
+		}
+		return isapi.LightModeLabel(mode)
+	}
+
+	setLightMode := func(mode string) (string, error) {
+		lCtx, lCancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer lCancel()
+		if err := lightController.SetMode(lCtx, mode); err != nil {
+			return "", err
+		}
+		return isapi.LightModeLabel(mode), nil
+	}
+
+	restartApp := func() {
+		alarmService.Stop()
+		core.StopContinuousRecording()
+		time.Sleep(1 * time.Second)
+		os.Exit(1)
+	}
+
+	rebootHost := func() error {
+		alarmService.Stop()
+		core.StopContinuousRecording()
+		time.Sleep(1 * time.Second)
+		return core.RebootHost()
 	}
 
 	if telegramService != nil {
-		go telegramService.StartListening(notifyManager, onDemandTelegram)
-	}
-	if baleService != nil {
-		go baleService.StartListening(notifyManager, onDemandBale)
+		tgActions := notify.BotActions{
+			OnDemandSnap: func(chatID int64) {
+				sCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer sCancel()
+				if imgs, err := mediaService.CaptureBurst(sCtx, 1, 0); err == nil && len(imgs) > 0 {
+					defer os.Remove(imgs[0])
+					_ = telegramService.SendPhotoToUser(chatID, imgs[0], "📸 عکس فوری دوربین\n🕒 "+time.Now().Format("15:04:05"))
+				}
+			},
+			OnDemandVideo: func(chatID int64) {
+				videoPath, err := media.RecordVideo(cfg.CameraIP, cfg.CameraUser, cfg.CameraPass, 15)
+				if err != nil {
+					log.Println("Error recording Telegram on-demand video:", err)
+					return
+				}
+				defer os.Remove(videoPath)
+				_ = telegramService.SendVideoToUser(chatID, videoPath, true)
+			},
+			OnSysInfo:      buildSysInfo,
+			OnGetLightMode: getLightLabel,
+			OnSetLightMode: setLightMode,
+			OnRestartApp:   restartApp,
+			OnRebootHost:   rebootHost,
+		}
+		go telegramService.StartListening(notifyManager, tgActions)
 	}
 
-	// Web Dashboard Server
+	if baleService != nil {
+		baleActions := notify.BotActions{
+			OnDemandSnap: func(chatID int64) {
+				sCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer sCancel()
+				if imgs, err := mediaService.CaptureBurst(sCtx, 1, 0); err == nil && len(imgs) > 0 {
+					defer os.Remove(imgs[0])
+					_ = baleService.SendPhotoToUser(chatID, imgs[0], "📸 عکس فوری دوربین\n🕒 "+time.Now().Format("15:04:05"))
+				}
+			},
+			OnDemandVideo: func(chatID int64) {
+				videoPath, err := media.RecordVideo(cfg.CameraIP, cfg.CameraUser, cfg.CameraPass, 15)
+				if err != nil {
+					log.Println("Error recording Bale on-demand video:", err)
+					return
+				}
+				defer os.Remove(videoPath)
+				_ = baleService.SendVideoToUser(chatID, videoPath, true)
+			},
+			OnSysInfo:      buildSysInfo,
+			OnGetLightMode: getLightLabel,
+			OnSetLightMode: setLightMode,
+			OnRestartApp:   restartApp,
+			OnRebootHost:   rebootHost,
+		}
+		go baleService.StartListening(notifyManager, baleActions)
+	}
+
 	webServer := web.NewServer(
 		cfg.WebPort,
 		cfg.RecordingPath,
@@ -156,12 +270,13 @@ func main() {
 		mediaService,
 		presenceService,
 		listener,
+		lightController,
+		soundMonitor,
 	)
 
 	go webServer.Start()
 	go listener.Start(ctx)
 
-	// Wait for shutdown signal
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	<-sigChan
