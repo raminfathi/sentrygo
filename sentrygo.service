@@ -28,3 +28,13 @@ sudo loginctl enable-linger $USER
 
 # دیدن لاگ سرویس:
 journalctl --user -u sentrygo.service -f
+
+# فعال‌سازی سرویس برای بالا آمدن خودکار بعد از روشن شدن سیستم
+systemctl --user daemon-reload
+systemctl --user enable --now sentrygo.service
+
+# برای اینکه حتی بدون لاگین گرافیکی هم بعد از ری‌بوت اجرا شود:
+sudo loginctl enable-linger $USER
+
+# دیدن لاگ سرویس:
+journalctl --user -u sentrygo.service -f
