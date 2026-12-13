@@ -1,0 +1,30 @@
+۵. فایل جدید sentrygo.service (برای اجرای مستقیم روی مانجارو با پشتیبانی از آژیر اسپیکر و ری‌استارت خودکار)
+نکته برای مانجارو: برای اینکه سرویس بتواند صدای آژیر را روی اسپیکر دسکتاپ شما (PipeWire/PulseAudio) پخش کند، بهترین روش اجرای آن به عنوان User Service در systemd است:
+فایل زیر را در مسیر ~/.config/systemd/user/sentrygo.service قرار دهید (مسیر /home/YOUR_USER/SentryGo را با مسیر واقعی پروژه روی مانجارو جایگزین کنید):
+Ini
+[Unit]
+Description=SentryGo Smart Home Security System
+After=network-online.target pipewire.service pulseaudio.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/YOUR_USER/SentryGo
+ExecStart=/home/YOUR_USER/SentryGo/bin/sentrygo_linux
+Restart=always
+RestartSec=3
+Environment=TZ=Asia/Tehran
+
+[Install]
+WantedBy=default.target
+دستورات فعال‌سازی روی مانجارو:
+Bash
+# فعال‌سازی سرویس برای بالا آمدن خودکار بعد از روشن شدن سیستم
+systemctl --user daemon-reload
+systemctl --user enable --now sentrygo.service
+
+# برای اینکه حتی بدون لاگین گرافیکی هم بعد از ری‌بوت اجرا شود:
+sudo loginctl enable-linger $USER
+
+# دیدن لاگ سرویس:
+journalctl --user -u sentrygo.service -f
