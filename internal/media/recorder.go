@@ -2,6 +2,7 @@ package media
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log"
 	"net/url"
@@ -11,46 +12,65 @@ import (
 	"time"
 )
 
-// RecordVideo connects to the RTSP stream and records a short video clip.
+// RecordVideo records a short MP4 video clip (with audio) into snapshots/.
 func RecordVideo(cameraIP, username, password string, durationSeconds int) (string, error) {
-	if err := os.MkdirAll("snapshots", os.ModePerm); err != nil {
+	now := time.Now()
+	filename := fmt.Sprintf("snapshots/alert_%s_%03d.mp4",
+		now.Format("20060102_150405"),
+		now.Nanosecond()/1e6,
+	)
+	return RecordVideoToPath(context.Background(), cameraIP, username, password, durationSeconds, filename)
+}
+
+// RecordVideoToPath records an RTSP video clip (with AAC audio) to a specific destination path with timeout protection.
+func RecordVideoToPath(parentCtx context.Context, cameraIP, username, password string, durationSeconds int, destPath string) (string, error) {
+	if durationSeconds <= 0 {
+		durationSeconds = 10
+	}
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
 		return "", fmt.Errorf("failed to create directory: %w", err)
 	}
 
-	filename := fmt.Sprintf("snapshots/alert_%s.mp4", time.Now().Format("20060102_150405"))
-	absPath, err := filepath.Abs(filename)
+	absPath, err := filepath.Abs(destPath)
 	if err != nil {
-		absPath = filename
+		absPath = destPath
 	}
 
-	// URL Encode the password to safely handle special characters like '@'
 	safePassword := url.QueryEscape(password)
-
-	// ساخت URL استریم RTSP در هایک‌ویژن
 	rtspURL := fmt.Sprintf("rtsp://%s:%s@%s:554/Streaming/Channels/101", username, safePassword, cameraIP)
 
+	// Hard timeout so FFmpeg can never hang indefinitely
+	timeout := time.Duration(durationSeconds+25) * time.Second
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
+	defer cancel()
+
 	durationArg := fmt.Sprintf("%d", durationSeconds)
-	cmd := exec.Command("ffmpeg",
+	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-y",
+		"-hide_banner",
+		"-loglevel", "error",
 		"-rtsp_transport", "tcp",
+		"-rw_timeout", "15000000",
 		"-i", rtspURL,
 		"-t", durationArg,
-		"-c:v", "copy", "-an",
-		"-c:a", "aac", // صدا را به فرمت استاندارد MP4 تبدیل کن
+		"-c:v", "copy",
+		"-c:a", "aac",
+		"-b:a", "64k",
+		"-movflags", "+faststart",
 		absPath,
 	)
 
-	// گرفتن لاگ‌های خطای FFmpeg برای دیباگ دقیق‌تر
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
-	log.Printf("FFmpeg: Starting video recording for %d seconds...", durationSeconds)
+	log.Printf("FFmpeg: Starting video+audio recording (%ds) -> %s", durationSeconds, filepath.Base(absPath))
 
 	if err := cmd.Run(); err != nil {
-		// حالا اگر خطا بدهد، دلیل دقیق آن را در ترمینال می‌بینیم
+		_ = os.Remove(absPath)
 		return "", fmt.Errorf("ffmpeg recording failed: %v | Details: %s", err, stderr.String())
 	}
 
-	log.Printf("FFmpeg: Video successfully recorded: %s", absPath)
+	log.Printf("FFmpeg: Video recorded successfully: %s", filepath.Base(absPath))
 	return absPath, nil
 }

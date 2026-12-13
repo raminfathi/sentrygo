@@ -1,6 +1,8 @@
 package web
 
 import (
+	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -9,47 +11,90 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/raminfathi/sentrygo/internal/core"
+	"github.com/raminfathi/sentrygo/internal/isapi"
+	"github.com/raminfathi/sentrygo/internal/media"
+	"github.com/raminfathi/sentrygo/internal/notify"
 )
 
 type Server struct {
-	port         string
-	checkStatus  func() bool
-	toggleStatus func() bool
+	port      string
+	recPath   string
+	state     *core.SystemState
+	manager   *notify.Manager
+	mediaSvc  *media.Service
+	presence  *core.PresenceService
+	listener  *isapi.Listener
+	startTime time.Time
 }
 
-func NewServer(port string, check func() bool, toggle func() bool) *Server {
+func NewServer(
+	port string,
+	recPath string,
+	state *core.SystemState,
+	manager *notify.Manager,
+	mediaSvc *media.Service,
+	presence *core.PresenceService,
+	listener *isapi.Listener,
+) *Server {
 	if port == "" {
 		port = ":8080"
 	}
-	return &Server{port: port, checkStatus: check, toggleStatus: toggle}
+	if recPath == "" {
+		recPath = "./archive/records"
+	}
+	return &Server{
+		port:      port,
+		recPath:   recPath,
+		state:     state,
+		manager:   manager,
+		mediaSvc:  mediaSvc,
+		presence:  presence,
+		listener:  listener,
+		startTime: time.Now(),
+	}
 }
 
 func (s *Server) Start() {
-	// پوشاندن تمام APIها با لایه امنیتی
-	http.HandleFunc("/", s.basicAuth(s.handleIndex))
-	http.HandleFunc("/api/settings", s.basicAuth(s.handleSettings))
-	http.HandleFunc("/api/stream", s.basicAuth(s.handleStream))
-	http.HandleFunc("/api/action/snapshot", s.basicAuth(s.handleSnapshot))
-	http.HandleFunc("/api/action/record", s.basicAuth(s.handleRecord))
-	http.HandleFunc("/api/archive", s.basicAuth(s.handleArchiveList))
-	http.HandleFunc("/api/restart", s.basicAuth(s.handleRestart))
-	http.HandleFunc("/api/status", s.basicAuth(s.handleStatus))
+	mux := http.NewServeMux()
 
-	// قفل کردن دسترسی مستقیم به فایل‌های پوشه archive
+	mux.HandleFunc("/", s.basicAuth(s.handleIndex))
+	mux.HandleFunc("/api/health", s.basicAuth(s.handleHealth))
+	mux.HandleFunc("/api/status", s.basicAuth(s.handleStatus))
+	mux.HandleFunc("/api/stream", s.basicAuth(s.handleStream))
+	mux.HandleFunc("/api/action/snapshot", s.basicAuth(s.handleSnapshot))
+	mux.HandleFunc("/api/action/record", s.basicAuth(s.handleRecord))
+	mux.HandleFunc("/api/alarm/start", s.basicAuth(s.handleAlarmStart))
+	mux.HandleFunc("/api/alarm/stop", s.basicAuth(s.handleAlarmStop))
+	mux.HandleFunc("/api/archive", s.basicAuth(s.handleArchive))
+	mux.HandleFunc("/api/settings", s.basicAuth(s.handleSettings))
+	mux.HandleFunc("/api/test/sms", s.basicAuth(s.handleTestSMS))
+	mux.HandleFunc("/api/test/notify", s.basicAuth(s.handleTestNotify))
+	mux.HandleFunc("/api/logs", s.basicAuth(s.handleLogs))
+	mux.HandleFunc("/api/restart", s.basicAuth(s.handleRestart))
+
 	archiveHandler := http.StripPrefix("/archive/", http.FileServer(http.Dir("archive")))
-	http.HandleFunc("/archive/", s.basicAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/archive/", s.basicAuth(func(w http.ResponseWriter, r *http.Request) {
 		archiveHandler.ServeHTTP(w, r)
 	}))
 
+	recordsHandler := http.StripPrefix("/records/", http.FileServer(http.Dir(s.recPath)))
+	mux.HandleFunc("/records/", s.basicAuth(func(w http.ResponseWriter, r *http.Request) {
+		recordsHandler.ServeHTTP(w, r)
+	}))
+
 	log.Printf("🌐 Web Dashboard running at http://localhost%s", s.port)
-	if err := http.ListenAndServe(s.port, nil); err != nil {
+	if err := http.ListenAndServe(s.port, mux); err != nil {
 		log.Fatalf("Web server failed: %v", err)
 	}
 }
+
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
@@ -60,12 +105,74 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Error loading dashboard: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	tmpl.Execute(w, nil)
+	_ = tmpl.Execute(w, nil)
 }
 
-// ---------------------------------------------------------
-// سیستم ارسال فوری فریم‌ها برای جلوگیری از بافر شدن ویدیو در Go
-// ---------------------------------------------------------
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+
+	camConn := s.listener != nil && s.listener.IsConnected()
+	tgConn := s.manager.Telegram != nil && s.manager.Telegram.IsConnected()
+	baleConn := s.manager.Bale != nil && s.manager.Bale.IsConnected()
+	alarmPlaying := s.manager.Alarm != nil && s.manager.Alarm.IsPlaying()
+
+	anyoneHome := false
+	var activeDevices []string
+	nightEnabled := false
+	nightActiveNow := false
+	if s.presence != nil {
+		nightEnabled = s.presence.IsNightGuardEnabled()
+		nightActiveNow = nightEnabled && s.presence.IsNightWindow(time.Now())
+		anyoneHome, activeDevices = s.presence.IsAnyoneHome()
+	}
+
+	diskPath := s.recPath
+	if _, err := os.Stat(diskPath); err != nil {
+		diskPath = "."
+	}
+	usedPct, freeGB, totalGB := core.GetDiskUsage(diskPath)
+
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"armed":              s.state.IsArmed(),
+		"last_actor":         s.state.GetLastActor(),
+		"updated_at":         s.state.GetUpdatedAt().Format("2006-01-02 15:04:05"),
+		"camera_connected":   camConn,
+		"telegram_connected": tgConn,
+		"bale_connected":     baleConn,
+		"alarm_playing":      alarmPlaying,
+		"silent_detection":   strings.ToLower(strings.TrimSpace(os.Getenv("SILENT_DETECTION"))) == "true",
+		"night_enabled":      nightEnabled,
+		"night_active_now":   nightActiveNow,
+		"anyone_home":        anyoneHome,
+		"home_devices":       activeDevices,
+		"disk_used_percent":  fmt.Sprintf("%.1f", usedPct),
+		"disk_free_gb":       fmt.Sprintf("%.1f", freeGB),
+		"disk_total_gb":      fmt.Sprintf("%.1f", totalGB),
+		"uptime_seconds":     int64(time.Since(s.startTime).Seconds()),
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodPost {
+		source := "داشبورد وب (Admin Panel)"
+		if s.state.IsArmed() {
+			s.manager.DisarmSystem(source)
+		} else {
+			s.manager.ArmSystem(source)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"armed":      s.state.IsArmed(),
+			"last_actor": s.state.GetLastActor(),
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"armed":      s.state.IsArmed(),
+		"last_actor": s.state.GetLastActor(),
+	})
+}
+
 type flushWriter struct {
 	w http.ResponseWriter
 	f http.Flusher
@@ -74,7 +181,7 @@ type flushWriter struct {
 func (fw *flushWriter) Write(p []byte) (n int, err error) {
 	n, err = fw.w.Write(p)
 	if fw.f != nil {
-		fw.f.Flush() // شلیک فوری اطلاعات به مرورگر کاربر
+		fw.f.Flush()
 	}
 	return
 }
@@ -82,204 +189,455 @@ func (fw *flushWriter) Write(p []byte) (n int, err error) {
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	cameraIP := os.Getenv("CAMERA_IP")
 	cameraUser := os.Getenv("CAMERA_USER")
-	cameraPass := os.Getenv("CAMERA_PASS")
+	cameraPass := url.QueryEscape(os.Getenv("CAMERA_PASS"))
 
-	encodedPass := url.QueryEscape(cameraPass)
-	streamURL := fmt.Sprintf("rtsp://%s:%s@%s:554/Streaming/Channels/101", cameraUser, encodedPass, cameraIP)
+	// Default to Hikvision Sub-Stream (102) to save CPU/bandwidth & camera RTSP slots. Pass ?hq=1 for Main Stream (101).
+	channel := "102"
+	if r.URL.Query().Get("hq") == "1" {
+		channel = "101"
+	}
+	streamURL := fmt.Sprintf("rtsp://%s:%s@%s:554/Streaming/Channels/%s", cameraUser, cameraPass, cameraIP, channel)
 
-	// کلمه boundary باید دقیقاً با استانداردی که FFmpeg می‌فرستد یکی باشد
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=ffmpeg")
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Connection", "close")
 
-	flusher, ok := w.(http.Flusher)
-	if ok {
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
 		flusher.Flush()
 	}
-
-	// استفاده از FlushWriter اختصاصی که بالا ساختیم
 	fw := &flushWriter{w: w, f: flusher}
 
-	cmd := exec.Command("ffmpeg",
+	// Tied to r.Context() so FFmpeg is killed immediately when the user closes or leaves the tab!
+	cmd := exec.CommandContext(r.Context(), "ffmpeg",
+		"-hide_banner",
+		"-loglevel", "error",
 		"-rtsp_transport", "tcp",
+		"-rw_timeout", "15000000",
 		"-fflags", "nobuffer",
+		"-flags", "low_delay",
 		"-i", streamURL,
-		"-f", "mpjpeg", // خروجی استاندارد استریم وب
-		"-q:v", "7", // کیفیت تصویر
-		"-r", "15", // فریم‌ریت منطقی برای وب
+		"-f", "mpjpeg",
+		"-q:v", "6",
+		"-r", "12",
 		"-",
 	)
-
-	// حالا خروجی به جای w، به FlushWriter ما متصل می‌شود
 	cmd.Stdout = fw
 
-	// اجرای استریم (تا زمانی که کاربر صفحه را ببندد اجرا می‌ماند)
-	if err := cmd.Run(); err != nil {
-		log.Println("Stream connection closed by user or error:", err)
+	if err := cmd.Run(); err != nil && r.Context().Err() == nil {
+		log.Printf("Web stream ended: %v", err)
 	}
 }
 
-// ---------------------------------------------------------
-// مدیریت تنظیمات .env
-// ---------------------------------------------------------
-
-func updateEnvFile(updates map[string]string) {
-	content, err := os.ReadFile(".env")
-	if err != nil {
-		log.Println("Error reading .env file:", err)
+func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
-	lines := strings.Split(string(content), "\n")
-	for i, line := range lines {
-		for key, val := range updates {
-			if strings.HasPrefix(strings.TrimSpace(line), key+"=") {
-				lines[i] = key + "=" + val
-			}
-		}
-	}
-	os.WriteFile(".env", []byte(strings.Join(lines, "\n")), 0644)
-}
-func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	cameraIP := os.Getenv("CAMERA_IP")
-	cameraUser := os.Getenv("CAMERA_USER")
-	cameraPass := url.QueryEscape(os.Getenv("CAMERA_PASS"))
-	streamURL := fmt.Sprintf("rtsp://%s:%s@%s:554/Streaming/Channels/101", cameraUser, cameraPass, cameraIP)
+	fileName := fmt.Sprintf("archive/snap_%s.jpg", time.Now().Format("2006-01-02_15-04-05"))
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
 
-	os.MkdirAll("archive", os.ModePerm)
-	fileName := fmt.Sprintf("archive/snap_%s.jpg", time.Now().Format("15-04-05"))
-
-	cmd := exec.Command("ffmpeg", "-y", "-rtsp_transport", "tcp", "-i", streamURL, "-vframes", "1", "-q:v", "2", fileName)
-
-	if err := cmd.Run(); err != nil {
-		json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": "خطا در ثبت عکس"})
+	if err := s.mediaSvc.CaptureSingleToPath(ctx, fileName); err != nil {
+		log.Printf("Manual snapshot error: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": "خطا در ثبت عکس از دوربین"})
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]string{"status": "success", "message": "عکس با موفقیت ذخیره شد"})
+
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status":  "success",
+		"message": "عکس لحظه‌ای با موفقیت در آرشیو ذخیره شد",
+		"url":     "/" + fileName,
+	})
 }
 
 func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
+
+	dur := 15
+	if dStr := r.URL.Query().Get("duration"); dStr != "" {
+		if parsed, err := strconv.Atoi(dStr); err == nil && parsed >= 5 && parsed <= 60 {
+			dur = parsed
+		}
+	}
 
 	cameraIP := os.Getenv("CAMERA_IP")
 	cameraUser := os.Getenv("CAMERA_USER")
-	cameraPass := url.QueryEscape(os.Getenv("CAMERA_PASS"))
-	streamURL := fmt.Sprintf("rtsp://%s:%s@%s:554/Streaming/Channels/101", cameraUser, cameraPass, cameraIP)
+	cameraPass := os.Getenv("CAMERA_PASS")
+	fileName := fmt.Sprintf("archive/vid_%s.mp4", time.Now().Format("2006-01-02_15-04-05"))
 
-	os.MkdirAll("archive", os.ModePerm)
-	fileName := fmt.Sprintf("archive/vid_%s.mp4", time.Now().Format("15-04-05"))
-
-	// اجرای ضبط در پس‌زمینه تا سایت برای ۲۵ ثانیه قفل نشود
 	go func() {
-		cmd := exec.Command("ffmpeg", "-y", "-rtsp_transport", "tcp", "-i", streamURL, "-t", "10", "-c:v", "copy", "-an", fileName)
-		cmd.Run()
+		if _, err := media.RecordVideoToPath(context.Background(), cameraIP, cameraUser, cameraPass, dur, fileName); err != nil {
+			log.Printf("Manual web record failed: %v", err)
+		}
 	}()
 
-	json.NewEncoder(w).Encode(map[string]string{"status": "success", "message": "ضبط ۲۵ ثانیه‌ای شروع شد"})
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status":  "success",
+		"message": fmt.Sprintf("ضبط ویدیو %d ثانیه‌ای (با صدا) آغاز شد...", dur),
+	})
 }
 
-func (s *Server) handleArchiveList(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAlarmStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	s.manager.TriggerAlarm("داشبورد وب (Admin Panel)")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "success", "alarm_playing": true, "message": "آژیر روی سیستم فعال شد"})
+}
+
+func (s *Server) handleAlarmStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	s.manager.StopAlarm("داشبورد وب (Admin Panel)")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "success", "alarm_playing": false, "message": "آژیر متوقف شد"})
+}
+
+type archiveItem struct {
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	RelPath  string `json:"rel_path"`
+	Type     string `json:"type"`
+	Category string `json:"category"` // manual | silent | records
+	Date     string `json:"date"`
+	SizeKB   int64  `json:"size_kb"`
+	ModTime  int64  `json:"mod_time"`
+}
+
+func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	files, err := os.ReadDir("archive")
-	if err != nil {
-		json.NewEncoder(w).Encode([]map[string]string{})
+	if r.Method == http.MethodDelete {
+		s.handleArchiveDelete(w, r)
 		return
 	}
 
-	var fileList []map[string]string
-	for _, f := range files {
-		if f.IsDir() {
-			continue
-		}
+	categoryFilter := r.URL.Query().Get("category") // "", "all", "manual", "silent", "records"
+	dateFilter := strings.TrimSpace(r.URL.Query().Get("date"))
 
-		fileType := "image"
-		if strings.HasSuffix(f.Name(), ".mp4") {
-			fileType = "video"
-		}
+	var items []archiveItem
+	cleanRecPath := filepath.Clean(s.recPath)
 
-		fileList = append(fileList, map[string]string{
-			"name": f.Name(),
-			"url":  "/archive/" + f.Name(),
-			"type": fileType,
-		})
+	// 1. Scan archive/ (manual files + daily silent folders)
+	if entries, err := os.ReadDir("archive"); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				if categoryFilter != "" && categoryFilter != "all" && categoryFilter != "manual" {
+					continue
+				}
+				info, err := e.Info()
+				if err != nil {
+					continue
+				}
+				ftype := detectMediaType(e.Name())
+				if ftype == "" {
+					continue
+				}
+				d := info.ModTime().Format("2006-01-02")
+				if dateFilter != "" && d != dateFilter {
+					continue
+				}
+				items = append(items, archiveItem{
+					Name:     e.Name(),
+					URL:      "/archive/" + e.Name(),
+					RelPath:  "archive/" + e.Name(),
+					Type:     ftype,
+					Category: "manual",
+					Date:     d,
+					SizeKB:   info.Size() / 1024,
+					ModTime:  info.ModTime().Unix(),
+				})
+				continue
+			}
+
+			// Skip records subdir here (handled in step 2)
+			subFull := filepath.Clean(filepath.Join("archive", e.Name()))
+			if subFull == cleanRecPath || e.Name() == "records" {
+				continue
+			}
+
+			// Daily Silent Detection folders (YYYY-MM-DD)
+			if categoryFilter != "" && categoryFilter != "all" && categoryFilter != "silent" {
+				continue
+			}
+			if dateFilter != "" && e.Name() != dateFilter {
+				continue
+			}
+
+			if subFiles, err := os.ReadDir(subFull); err == nil {
+				for _, sf := range subFiles {
+					if sf.IsDir() {
+						continue
+					}
+					info, err := sf.Info()
+					if err != nil {
+						continue
+					}
+					ftype := detectMediaType(sf.Name())
+					if ftype == "" {
+						continue
+					}
+					items = append(items, archiveItem{
+						Name:     sf.Name(),
+						URL:      "/archive/" + e.Name() + "/" + sf.Name(),
+						RelPath:  "archive/" + e.Name() + "/" + sf.Name(),
+						Type:     ftype,
+						Category: "silent",
+						Date:     e.Name(),
+						SizeKB:   info.Size() / 1024,
+						ModTime:  info.ModTime().Unix(),
+					})
+				}
+			}
+		}
 	}
 
-	// برعکس کردن لیست برای اینکه عکس‌های جدیدتر اول نمایش داده شوند
-	for i, j := 0, len(fileList)-1; i < j; i, j = i+1, j-1 {
-		fileList[i], fileList[j] = fileList[j], fileList[i]
+	// 2. Scan 24/7 continuous recordings folder
+	if categoryFilter == "" || categoryFilter == "all" || categoryFilter == "records" {
+		if recFiles, err := os.ReadDir(s.recPath); err == nil {
+			for _, rf := range recFiles {
+				if rf.IsDir() {
+					continue
+				}
+				info, err := rf.Info()
+				if err != nil {
+					continue
+				}
+				ftype := detectMediaType(rf.Name())
+				if ftype == "" {
+					continue
+				}
+				d := info.ModTime().Format("2006-01-02")
+				if dateFilter != "" && d != dateFilter {
+					continue
+				}
+				items = append(items, archiveItem{
+					Name:     rf.Name(),
+					URL:      "/records/" + rf.Name(),
+					RelPath:  "records/" + rf.Name(),
+					Type:     ftype,
+					Category: "records",
+					Date:     d,
+					SizeKB:   info.Size() / 1024,
+					ModTime:  info.ModTime().Unix(),
+				})
+			}
+		}
 	}
 
-	json.NewEncoder(w).Encode(fileList)
+	// Sort newest first
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].ModTime > items[j].ModTime
+	})
+
+	// Limit response to newest 120 items to keep browser fast
+	if len(items) > 120 {
+		items = items[:120]
+	}
+	if items == nil {
+		items = []archiveItem{}
+	}
+
+	_ = json.NewEncoder(w).Encode(items)
 }
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	if r.Method == http.MethodPost {
-		newState := s.toggleStatus()
-		json.NewEncoder(w).Encode(map[string]bool{"armed": newState})
+
+func (s *Server) handleArchiveDelete(w http.ResponseWriter, r *http.Request) {
+	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if relPath == "" || strings.Contains(relPath, "..") {
+		http.Error(w, `{"status":"error","message":"مسیر نامعتبر"}`, http.StatusBadRequest)
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]bool{"armed": s.checkStatus()})
+
+	var fullPath string
+	if strings.HasPrefix(relPath, "archive/") {
+		fullPath = filepath.Clean(relPath)
+	} else if strings.HasPrefix(relPath, "records/") {
+		baseName := strings.TrimPrefix(relPath, "records/")
+		if strings.Contains(baseName, "/") || strings.Contains(baseName, "\\") {
+			http.Error(w, `{"status":"error","message":"مسیر نامعتبر"}`, http.StatusBadRequest)
+			return
+		}
+		fullPath = filepath.Join(s.recPath, baseName)
+	} else {
+		http.Error(w, `{"status":"error","message":"دسترسی غیرمجاز"}`, http.StatusForbidden)
+		return
+	}
+
+	if err := os.Remove(fullPath); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": "خطا در حذف فایل"})
+		return
+	}
+
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "success", "message": "فایل با موفقیت حذف شد"})
 }
+
+func detectMediaType(name string) string {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.HasSuffix(lower, ".jpg"), strings.HasSuffix(lower, ".jpeg"), strings.HasSuffix(lower, ".png"):
+		return "image"
+	case strings.HasSuffix(lower, ".mp4"):
+		return "video"
+	case strings.HasSuffix(lower, ".mkv"):
+		return "mkv"
+	default:
+		return ""
+	}
+}
+
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
+	keys := []string{
+		"CAMERA_IP", "CAMERA_USER", "CAMERA_PASS",
+		"RECORDING_PATH", "RETENTION_DAYS", "SILENT_DETECTION", "ALERT_COOLDOWN_SECONDS",
+		"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_PROXY",
+		"BALE_BOT_TOKEN", "BALE_CHAT_ID",
+		"SMS_ACCOUNTS", "SMS_PATTERN_CODE", "SMS_STARTUP_PATTERN",
+		"STARTUP_SMS_ENABLED", "STARTUP_BOT_NOTIFY", "STARTUP_MESSAGE",
+		"NIGHT_GUARD_ENABLED", "NIGHT_START", "NIGHT_END", "HOME_DEVICE_IPS",
+		"NIGHT_CONFIRM_SECONDS", "NIGHT_REQUIRE_CONFIRM",
+		"ALARM_SOUND_PATH", "AUTO_ALARM_ON_INTRUSION",
+		"DASHBOARD_USER",
+	}
+
 	if r.Method == http.MethodGet {
-		settings := map[string]string{
-			"CAMERA_IP":           os.Getenv("CAMERA_IP"),
-			"CAMERA_USER":         os.Getenv("CAMERA_USER"),
-			"CAMERA_PASS":         os.Getenv("CAMERA_PASS"),
-			"SMS_ACCOUNTS":        os.Getenv("SMS_ACCOUNTS"), // تغییر به متغیر شما
-			"SMS_PATTERN_CODE":    os.Getenv("SMS_PATTERN_CODE"),
-			"SMS_STARTUP_PATTERN": os.Getenv("SMS_STARTUP_PATTERN"),
-			"SMS_PHONES":          os.Getenv("SMS_PHONES"), // اگر در env ندارید اضافه کنید
-			"TELEGRAM_BOT_TOKEN":  os.Getenv("TELEGRAM_BOT_TOKEN"),
-			"BALE_BOT_TOKEN":      os.Getenv("BALE_BOT_TOKEN"),
+		settings := make(map[string]string, len(keys))
+		for _, k := range keys {
+			settings[k] = os.Getenv(k)
 		}
-		json.NewEncoder(w).Encode(settings)
+		_ = json.NewEncoder(w).Encode(settings)
 		return
 	}
 
 	if r.Method == http.MethodPost {
-		var newSettings map[string]string
-		if err := json.NewDecoder(r.Body).Decode(&newSettings); err != nil {
+		var incoming map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		log.Printf("📥 داده‌های دریافت شده از سایت: %v", newSettings)
-		updateEnvFile(newSettings)
-		for key, val := range newSettings {
-			os.Setenv(key, val)
+
+		// Allowlist keys to prevent arbitrary env injection
+		allowed := make(map[string]bool, len(keys)+1)
+		for _, k := range keys {
+			allowed[k] = true
 		}
-		json.NewEncoder(w).Encode(map[string]string{"status": "success", "message": "تنظیمات با موفقیت ذخیره شد"})
+		allowed["DASHBOARD_PASS"] = true
+
+		cleanUpdates := make(map[string]string)
+		for k, v := range incoming {
+			if !allowed[k] {
+				continue
+			}
+			// Don't overwrite dashboard password if submitted blank
+			if k == "DASHBOARD_PASS" && strings.TrimSpace(v) == "" {
+				continue
+			}
+			cleanUpdates[k] = v
+		}
+
+		if err := core.UpdateEnvFile(cleanUpdates); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": "خطا در نوشتن فایل .env: " + err.Error()})
+			return
+		}
+
+		// Reload SMS accounts live
+		if s.manager.SMS != nil {
+			s.manager.SMS.ReloadFromEnv()
+		}
+
+		log.Printf("⚙️ تنظیمات سیستم از داشبورد وب بروزرسانی شد (%d کلید).", len(cleanUpdates))
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"status":  "success",
+			"message": "تنظیمات با موفقیت در .env ذخیره شد. برای اعمال تغییرات دوربین/ربات‌ها ری‌استارت کنید.",
+		})
+		return
 	}
+
+	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 }
 
-// تابع ری‌استارت سیستم
+func (s *Server) handleTestSMS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if s.manager.SMS == nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": "سرویس پیامک فعال نیست"})
+		return
+	}
+	if err := s.manager.SMS.SendTestSMS(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": err.Error()})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "success", "message": "پیامک تست به صف ارسال فرستاده شد"})
+}
+
+func (s *Server) handleTestNotify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := s.manager.SendTestNotification(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": err.Error()})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "success", "message": "پیام تست به ربات‌های متصل ارسال شد"})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"logs": core.GetRecentLogs(150),
+	})
+}
+
 func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"message": "سیستم در حال راه‌اندازی مجدد است..."})
-
-		// یک ثانیه تاخیر برای رسیدن پیام به مرورگر، سپس توقف برنامه
-		go func() {
-			core.StopContinuousRecording()
-			time.Sleep(1 * time.Second)
-			os.Exit(0) // در لینوکس، سرویس systemd به صورت خودکار برنامه را دوباره روشن می‌کند
-		}()
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "success", "message": "سیستم در حال ذخیره فایل ضبط و راه‌اندازی مجدد است..."})
+
+	go func() {
+		log.Println("🔄 درخواست ری‌استارت از داشبورد وب دریافت شد...")
+		if s.manager.Alarm != nil {
+			s.manager.Alarm.Stop()
+		}
+		core.StopContinuousRecording()
+		time.Sleep(1 * time.Second)
+		// Non-zero exit ensures systemd Restart=on-failure / Restart=always and Docker restart cleanly
+		os.Exit(1)
+	}()
 }
 
-// لایه امنیتی برای بررسی نام کاربری و رمز عبور مرورگر
 func (s *Server) basicAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
 
 		expectedUser := os.Getenv("DASHBOARD_USER")
 		expectedPass := os.Getenv("DASHBOARD_PASS")
-
 		if expectedUser == "" {
 			expectedUser = "admin"
 		}
@@ -287,7 +645,10 @@ func (s *Server) basicAuth(next http.HandlerFunc) http.HandlerFunc {
 			expectedPass = "admin"
 		}
 
-		if !ok || user != expectedUser || pass != expectedPass {
+		userMatch := subtle.ConstantTimeCompare([]byte(user), []byte(expectedUser)) == 1
+		passMatch := subtle.ConstantTimeCompare([]byte(pass), []byte(expectedPass)) == 1
+
+		if !ok || !userMatch || !passMatch {
 			w.Header().Set("WWW-Authenticate", `Basic realm="SentryGo Security Dashboard"`)
 			http.Error(w, "Unauthorized Access", http.StatusUnauthorized)
 			return

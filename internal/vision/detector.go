@@ -3,19 +3,18 @@ package vision
 import (
 	"fmt"
 	"image"
-	_ "image/jpeg" // Required to decode JPEG images from the camera
+	"image/color"
+	_ "image/jpeg"
 	"log"
 	"os"
 
 	pigo "github.com/esimov/pigo/core"
 )
 
-// FaceDetector wraps the Pigo face detection engine.
 type FaceDetector struct {
 	classifier *pigo.Pigo
 }
 
-// NewFaceDetector loads the cascade file and initializes the engine.
 func NewFaceDetector(cascadePath string) (*FaceDetector, error) {
 	cascadeFile, err := os.ReadFile(cascadePath)
 	if err != nil {
@@ -32,7 +31,7 @@ func NewFaceDetector(cascadePath string) (*FaceDetector, error) {
 	return &FaceDetector{classifier: classifier}, nil
 }
 
-// ContainsFace scans an image file and returns true if at least one face is detected.
+// ContainsFace scans an image (downscaled for speed) and returns true if at least one face is detected.
 func (fd *FaceDetector) ContainsFace(imagePath string) bool {
 	file, err := os.Open(imagePath)
 	if err != nil {
@@ -47,15 +46,17 @@ func (fd *FaceDetector) ContainsFace(imagePath string) bool {
 		return false
 	}
 
-	// Pigo requires grayscale pixels
-	pixels := pigo.RgbToGrayscale(img)
-	cols, rows := img.Bounds().Max.X, img.Bounds().Max.Y
+	// Downscale large camera snapshots (e.g. 1920x1080) to max width 640px for fast detection
+	resized := downscaleImage(img, 640)
+
+	pixels := pigo.RgbToGrayscale(resized)
+	cols, rows := resized.Bounds().Dx(), resized.Bounds().Dy()
 
 	cParams := pigo.CascadeParams{
-		MinSize:     50,   // Minimum face size (pixels) - adjust if camera is far
-		MaxSize:     1000, // Maximum face size
-		ShiftFactor: 0.1,  // Sliding window step
-		ScaleFactor: 1.1,  // Image scaling factor
+		MinSize:     24,
+		MaxSize:     400,
+		ShiftFactor: 0.1,
+		ScaleFactor: 1.1,
 		ImageParams: pigo.ImageParams{
 			Pixels: pixels,
 			Rows:   rows,
@@ -64,9 +65,29 @@ func (fd *FaceDetector) ContainsFace(imagePath string) bool {
 		},
 	}
 
-	// Run the cascade and filter overlapping detections
 	dets := fd.classifier.RunCascade(cParams, 0.0)
 	dets = fd.classifier.ClusterDetections(dets, 0.2)
 
 	return len(dets) > 0
+}
+
+func downscaleImage(src image.Image, maxWidth int) image.Image {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= maxWidth || w == 0 || h == 0 {
+		return src
+	}
+
+	newW := maxWidth
+	newH := (h * maxWidth) / w
+	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
+
+	for y := 0; y < newH; y++ {
+		srcY := b.Min.Y + (y*h)/newH
+		for x := 0; x < newW; x++ {
+			srcX := b.Min.X + (x*w)/newW
+			dst.Set(x, y, color.RGBAModel.Convert(src.At(srcX, srcY)))
+		}
+	}
+	return dst
 }

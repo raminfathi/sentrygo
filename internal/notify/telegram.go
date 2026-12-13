@@ -2,7 +2,9 @@ package notify
 
 import (
 	"fmt"
+	"html"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,14 +17,34 @@ import (
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
+type photoJob struct {
+	paths   []string
+	caption string
+}
+
 type TelegramService struct {
 	bot         *tgbotapi.BotAPI
 	chatIDs     []int64
-	cooldown    time.Duration
-	lastSent    time.Time
-	mu          sync.Mutex
-	queue       chan []string
+	mu          sync.RWMutex
+	queue       chan photoJob
 	isConnected bool
+}
+
+func NewTelegramService(token, proxyURL string, chatIDs []int64) *TelegramService {
+	svc := &TelegramService{
+		chatIDs: chatIDs,
+		queue:   make(chan photoJob, 50),
+	}
+	if strings.TrimSpace(token) != "" {
+		go svc.connectLoop(token, proxyURL)
+	}
+	return svc
+}
+
+func (t *TelegramService) IsConnected() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.isConnected && t.bot != nil
 }
 
 func (t *TelegramService) isAuthorized(id int64) bool {
@@ -34,332 +56,461 @@ func (t *TelegramService) isAuthorized(id int64) bool {
 	return false
 }
 
-func NewTelegramService(token, proxyURL string, chatIDs []int64, cooldown time.Duration) *TelegramService {
-	svc := &TelegramService{
-		chatIDs:  chatIDs,
-		cooldown: cooldown,
-		queue:    make(chan []string, 50),
+func buildHTTPClient(proxyURL string) *http.Client {
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 65 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
 	}
-	go svc.connectLoop(token, proxyURL)
-	return svc
+
+	if strings.TrimSpace(proxyURL) != "" {
+		parsedURL, err := url.Parse(strings.TrimSpace(proxyURL))
+		if err != nil {
+			log.Printf("⚠️ Invalid TELEGRAM_PROXY URL (%s): %v", proxyURL, err)
+		} else {
+			transport.Proxy = http.ProxyURL(parsedURL)
+		}
+	}
+
+	return &http.Client{
+		Transport: transport,
+		Timeout:   75 * time.Second, // Prevents infinite hang while still allowing 60s long-polling
+	}
 }
 
 func (t *TelegramService) connectLoop(token, proxyURL string) {
-	var client *http.Client
-	if proxyURL != "" {
-		parsedURL, _ := url.Parse(proxyURL)
-		client = &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(parsedURL)}}
-	} else {
-		client = &http.Client{}
-	}
+	client := buildHTTPClient(proxyURL)
 
 	for {
 		bot, err := tgbotapi.NewBotAPIWithClient(token, tgbotapi.APIEndpoint, client)
 		if err == nil {
-			log.Printf("Authorized on Telegram account: %s", bot.Self.UserName)
+			log.Printf("✅ Authorized on Telegram account: @%s", bot.Self.UserName)
 			t.mu.Lock()
 			t.bot = bot
 			t.isConnected = true
 			t.mu.Unlock()
+
 			go t.startWorker()
 			t.SendControlMenu()
 			return
 		}
-		log.Printf("Telegram Proxy down, retrying in 10s...")
+		log.Printf("⚠️ Telegram connection/proxy failed (%v), retrying in 10s...", err)
 		time.Sleep(10 * time.Second)
 	}
 }
 
-func (t *TelegramService) QueueBurstAlert(imagePaths []string) {
-	t.mu.Lock()
-	if time.Since(t.lastSent) < t.cooldown {
-		t.mu.Unlock()
-		for _, path := range imagePaths {
-			os.Remove(path)
-		}
+func (t *TelegramService) QueuePhotos(imagePaths []string, caption string) {
+	if len(imagePaths) == 0 {
 		return
 	}
-	t.lastSent = time.Now()
-	t.mu.Unlock()
-
+	job := photoJob{
+		paths:   append([]string(nil), imagePaths...),
+		caption: caption,
+	}
 	select {
-	case t.queue <- imagePaths:
-		log.Println("Alert added to offline queue. Telegram will process it when connected.")
+	case t.queue <- job:
 	default:
+		log.Println("⚠️ Telegram alert queue is full; dropping oldest-style overflow job.")
 	}
 }
 
 func (t *TelegramService) startWorker() {
-	for paths := range t.queue {
-		for {
-			err := t.sendAlbum(paths)
+	for job := range t.queue {
+		t.deliverJobPerChat(job)
+	}
+}
+
+func (t *TelegramService) deliverJobPerChat(job photoJob) {
+	if !t.IsConnected() || len(job.paths) == 0 {
+		return
+	}
+
+	alertKeyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🎥 دریافت فیلم لحظه‌ای", "status"),
+			tgbotapi.NewInlineKeyboardButtonData("🔊 پخش آژیر خطر", "play_alarm"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔇 قطع آژیر", "stop_alarm"),
+			tgbotapi.NewInlineKeyboardButtonData("🟢 غیرفعال کردن", "disarm"),
+		),
+	)
+
+	// Send independently to each chatID with max 3 attempts so one bad chat never blocks or spams others
+	for _, chatID := range t.chatIDs {
+		for attempt := 1; attempt <= 3; attempt++ {
+			err := t.sendPhotosToChat(chatID, job.paths, job.caption, alertKeyboard)
 			if err == nil {
-				go func(files []string) {
-					time.Sleep(5 * time.Minute)
-					for _, path := range files {
-						os.Remove(path)
-					}
-				}(paths)
 				break
 			}
 			if strings.Contains(err.Error(), "no such file") {
 				break
 			}
-			time.Sleep(10 * time.Second)
+			log.Printf("Telegram send attempt %d/3 failed for chat %d: %v", attempt, chatID, err)
+			time.Sleep(5 * time.Second)
 		}
 	}
 }
 
-// تابع ارسال تصاویر همراه با دکمه‌های شیشه‌ای
-func (t *TelegramService) sendAlbum(imagePaths []string) error {
-	if len(imagePaths) == 0 {
-		return nil
+func (t *TelegramService) sendPhotosToChat(chatID int64, imagePaths []string, caption string, keyboard tgbotapi.InlineKeyboardMarkup) error {
+	t.mu.RLock()
+	bot := t.bot
+	t.mu.RUnlock()
+	if bot == nil {
+		return fmt.Errorf("telegram not connected")
 	}
 
-	// دکمه‌هایی که زیر عکس خطر ظاهر می‌شوند
-	alertKeyboard := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("📷 دریافت عکس زنده", "status"),
-			tgbotapi.NewInlineKeyboardButtonData("🔊 پخش آژیر خطر", "play_alarm"),
-		),
-	)
-
-	var lastErr error
-	for _, chatID := range t.chatIDs {
-		// اگر فقط یک عکس بود
-		if len(imagePaths) == 1 {
-			photo := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(imagePaths[0]))
-			photo.Caption = "🚨 **فوری:** یک شخص رویت شد!\n🕒 زمان: " + time.Now().Format("2006-01-02 15:04:05")
-			photo.ParseMode = "Markdown"
-			photo.ReplyMarkup = alertKeyboard // چسباندن دکمه به عکس
-
-			if _, err := t.bot.Send(photo); err != nil {
-				lastErr = err
-			}
-			continue
-		}
-
-		// اگر چند عکس (آلبوم) بود
-		var mediaGroup []interface{}
-		for i, path := range imagePaths {
-			photo := tgbotapi.NewInputMediaPhoto(tgbotapi.FilePath(path))
-			if i == 0 {
-				photo.Caption = "📸 تصاویر تکمیلی\n🕒 زمان: " + time.Now().Format("2006-01-02 15:04:05")
-			}
-			mediaGroup = append(mediaGroup, photo)
-		}
-
-		msg := tgbotapi.MediaGroupConfig{ChatID: chatID, Media: mediaGroup}
-		if _, err := t.bot.SendMediaGroup(msg); err != nil {
-			lastErr = err
-		}
-
-		// در آلبوم‌ها نمی‌توان دکمه را مستقیم به عکس چسباند، پس یک پیام جداگانه بلافاصله می‌فرستیم
-		if lastErr == nil {
-			actionMsg := tgbotapi.NewMessage(chatID, "فرمان عملیاتی برای تصاویر بالا:")
-			actionMsg.ReplyMarkup = alertKeyboard
-			t.bot.Send(actionMsg)
-		}
+	if len(imagePaths) == 1 {
+		photo := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(imagePaths[0]))
+		photo.Caption = caption
+		photo.ReplyMarkup = keyboard
+		_, err := bot.Send(photo)
+		return err
 	}
-	return lastErr
+
+	var mediaGroup []interface{}
+	for i, path := range imagePaths {
+		p := tgbotapi.NewInputMediaPhoto(tgbotapi.FilePath(path))
+		if i == 0 {
+			p.Caption = caption
+		}
+		mediaGroup = append(mediaGroup, p)
+	}
+
+	msg := tgbotapi.MediaGroupConfig{ChatID: chatID, Media: mediaGroup}
+	if _, err := bot.SendMediaGroup(msg); err != nil {
+		return err
+	}
+
+	actionMsg := tgbotapi.NewMessage(chatID, "فرمان عملیاتی برای تصاویر بالا:")
+	actionMsg.ReplyMarkup = keyboard
+	_, _ = bot.Send(actionMsg)
+	return nil
 }
 
 func (t *TelegramService) SendVideoAlert(videoPath string) error {
-	t.mu.Lock()
-	if !t.isConnected {
-		t.mu.Unlock()
+	t.mu.RLock()
+	bot := t.bot
+	connected := t.isConnected
+	t.mu.RUnlock()
+	if !connected || bot == nil {
 		return fmt.Errorf("telegram not connected")
 	}
-	t.mu.Unlock()
 
 	var lastErr error
 	for _, chatID := range t.chatIDs {
 		video := tgbotapi.NewVideo(chatID, tgbotapi.FilePath(videoPath))
-		video.Caption = fmt.Sprintf("🎥 VIDEO ALERT: Intrusion Detected!\n🕒 Time: %s", time.Now().Format("2006-01-02 15:04:05"))
-		if _, err := t.bot.Send(video); err != nil {
+		video.Caption = fmt.Sprintf("🎥 ویدیو هشدار ورود غیرمجاز (با صدا)\n🕒 زمان: %s", time.Now().Format("2006-01-02 15:04:05"))
+		if _, err := bot.Send(video); err != nil {
 			lastErr = err
 		}
 	}
 	return lastErr
 }
 
-func (t *TelegramService) SendMarkdownMessage(text string) {
-	t.mu.Lock()
-	if !t.isConnected {
-		t.mu.Unlock()
+func (t *TelegramService) SendVideoToUser(chatID int64, videoPath string, isManual bool) error {
+	t.mu.RLock()
+	bot := t.bot
+	connected := t.isConnected
+	t.mu.RUnlock()
+	if !connected || bot == nil {
+		return fmt.Errorf("telegram not connected")
+	}
+
+	video := tgbotapi.NewVideo(chatID, tgbotapi.FilePath(videoPath))
+	if isManual {
+		video.Caption = "🎥 ویدیوی درخواستی لحظه‌ای دوربین (با صدا)\n🕒 " + time.Now().Format("15:04:05")
+	} else {
+		video.Caption = "🚨 فوری: شخص رویت شد!\n🕒 زمان: " + time.Now().Format("15:04:05")
+	}
+
+	_, err := bot.Send(video)
+	return err
+}
+
+func (t *TelegramService) SendText(text string) {
+	t.mu.RLock()
+	bot := t.bot
+	connected := t.isConnected
+	t.mu.RUnlock()
+	if !connected || bot == nil {
 		return
 	}
-	t.mu.Unlock()
 
 	for _, chatID := range t.chatIDs {
 		msg := tgbotapi.NewMessage(chatID, text)
-		msg.ParseMode = "Markdown"
-		t.bot.Send(msg)
+		if _, err := bot.Send(msg); err != nil {
+			log.Printf("Telegram SendText failed for %d: %v", chatID, err)
+		}
 	}
 }
 
-func (t *TelegramService) StartListening(state *core.SystemState, onDemand func(chatID int64)) {
+func (t *TelegramService) SendAlarmAlert(text string) {
+	t.mu.RLock()
+	bot := t.bot
+	connected := t.isConnected
+	t.mu.RUnlock()
+	if !connected || bot == nil {
+		return
+	}
+
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔇 قطع کردن آژیر", "stop_alarm"),
+			tgbotapi.NewInlineKeyboardButtonData("🎥 دریافت فیلم زنده", "status"),
+		),
+	)
+
+	for _, chatID := range t.chatIDs {
+		msg := tgbotapi.NewMessage(chatID, text)
+		msg.ReplyMarkup = kb
+		_, _ = bot.Send(msg)
+	}
+}
+
+func (t *TelegramService) SendNightCheck(imagePath, caption string) {
+	t.mu.RLock()
+	bot := t.bot
+	connected := t.isConnected
+	t.mu.RUnlock()
+	if !connected || bot == nil {
+		return
+	}
+
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("✅ بله، خودم هستم (لغو)", "night_confirm_home"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🚨 خیر! هشدار کامل بده", "night_confirm_intruder"),
+		),
+	)
+
+	for _, chatID := range t.chatIDs {
+		if imagePath != "" {
+			photo := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(imagePath))
+			photo.Caption = caption
+			photo.ReplyMarkup = kb
+			if _, err := bot.Send(photo); err == nil {
+				continue
+			}
+		}
+		msg := tgbotapi.NewMessage(chatID, caption)
+		msg.ReplyMarkup = kb
+		_, _ = bot.Send(msg)
+	}
+}
+
+func (t *TelegramService) SendControlMenu() {
+	t.mu.RLock()
+	bot := t.bot
+	connected := t.isConnected
+	t.mu.RUnlock()
+	if !connected || bot == nil {
+		return
+	}
+
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔴 فعال کردن (Arm)", "arm"),
+			tgbotapi.NewInlineKeyboardButtonData("🟢 غیرفعال کردن (Disarm)", "disarm"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("❓ وضعیت سیستم", "check_state"),
+			tgbotapi.NewInlineKeyboardButtonData("🎥 فیلم زنده (۱۵ ثانیه)", "status"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔊 پخش آژیر", "play_alarm"),
+			tgbotapi.NewInlineKeyboardButtonData("🔇 قطع آژیر", "stop_alarm"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⚙️ تنظیمات سریع (پیام شروع / بی‌صدا)", "quick_settings"),
+		),
+	)
+
+	for _, chatID := range t.chatIDs {
+		msg := tgbotapi.NewMessage(chatID, "🛡 <b>کنترل پنل SentryGo</b>\nفرمان مورد نظر را انتخاب کنید:")
+		msg.ParseMode = "HTML"
+		msg.ReplyMarkup = keyboard
+		_, _ = bot.Send(msg)
+	}
+}
+
+func (t *TelegramService) sendQuickSettingsMenu(chatID int64) {
+	t.mu.RLock()
+	bot := t.bot
+	t.mu.RUnlock()
+	if bot == nil {
+		return
+	}
+
+	smsOn := strings.ToLower(strings.TrimSpace(os.Getenv("STARTUP_SMS_ENABLED"))) != "false"
+	botOn := strings.ToLower(strings.TrimSpace(os.Getenv("STARTUP_BOT_NOTIFY"))) != "false"
+	silentOn := strings.ToLower(strings.TrimSpace(os.Getenv("SILENT_DETECTION"))) == "true"
+
+	badge := func(v bool) string {
+		if v {
+			return "✅"
+		}
+		return "❌"
+	}
+
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s پیامک شروع به کار", badge(smsOn)), "toggle_startup_sms"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s پیام ربات شروع به کار", badge(botOn)), "toggle_startup_bot"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s تشخیص بی‌صدا (Silent)", badge(silentOn)), "toggle_silent"),
+		),
+	)
+
+	msg := tgbotapi.NewMessage(chatID, "⚙️ <b>تنظیمات سریع</b>\nبرای تغییر هر گزینه کلیک کنید.\nبرای تغییر متن پیام شروع به کار دستور زیر را بفرستید:\n<code>/setstartupmsg متن دلخواه شما</code>")
+	msg.ParseMode = "HTML"
+	msg.ReplyMarkup = kb
+	_, _ = bot.Send(msg)
+}
+
+func (t *TelegramService) StartListening(manager *Manager, onDemand func(chatID int64)) {
 	for {
-		t.mu.Lock()
-		ready := t.isConnected
-		t.mu.Unlock()
-		if ready {
+		if t.IsConnected() {
 			break
 		}
 		time.Sleep(2 * time.Second)
 	}
 
+	t.mu.RLock()
+	bot := t.bot
+	t.mu.RUnlock()
+
 	u := tgbotapi.NewUpdate(0)
 	u.Timeout = 60
-	updates := t.bot.GetUpdatesChan(u)
+	updates := bot.GetUpdatesChan(u)
 
 	for update := range updates {
 		if update.CallbackQuery != nil {
-			if !t.isAuthorized(update.CallbackQuery.Message.Chat.ID) {
+			if update.CallbackQuery.Message == nil || !t.isAuthorized(update.CallbackQuery.Message.Chat.ID) {
 				continue
 			}
-			callback := tgbotapi.NewCallback(update.CallbackQuery.ID, "")
 
-			// استخراج نام کاربر تلگرام
-			userName := update.CallbackQuery.From.FirstName
-			if update.CallbackQuery.From.LastName != "" {
-				userName += " " + update.CallbackQuery.From.LastName
+			chatID := update.CallbackQuery.Message.Chat.ID
+			cbID := update.CallbackQuery.ID
+			data := update.CallbackQuery.Data
+
+			userName := strings.TrimSpace(update.CallbackQuery.From.FirstName + " " + update.CallbackQuery.From.LastName)
+			if userName == "" {
+				userName = "کاربر تلگرام"
 			}
+			actor := userName + " (تلگرام)"
 
-			switch update.CallbackQuery.Data {
-			case "arm":
-				state.Arm(userName) // پاس دادن نام کاربر
-				callback.Text = "سیستم مسلح شد! 🔴"
-				t.SendMarkdownMessage(fmt.Sprintf("🔴 سیستم امنیتی توسط **%s** (تلگرام) **فعال** شد.", userName))
-
-			case "disarm":
-				state.Disarm(userName) // پاس دادن نام کاربر
-				callback.Text = "سیستم غیرفعال شد! 🟢"
-				t.SendMarkdownMessage(fmt.Sprintf("🟢 سیستم امنیتی توسط **%s** (تلگرام) **غیرفعال** شد.", userName))
-
-			case "check_state": // منطق دکمه جدید
-				statusTxt := "🟢 غیرفعال (Disarmed)"
-				if state.IsArmed() {
-					statusTxt = "🔴 فعال (Armed)"
+			// Handle callbacks in goroutines so slow replies never freeze the update loop
+			go func() {
+				cbText := "انجام شد"
+				switch data {
+				case "arm":
+					manager.ArmSystem(actor)
+					cbText = "سیستم مسلح شد 🔴"
+				case "disarm":
+					manager.DisarmSystem(actor)
+					cbText = "سیستم غیرفعال شد 🟢"
+				case "check_state":
+					statusTxt := "🟢 غیرفعال (Disarmed)"
+					if manager.State.IsArmed() {
+						statusTxt = "🔴 فعال (Armed)"
+					}
+					alarmTxt := "خاموش"
+					if manager.Alarm != nil && manager.Alarm.IsPlaying() {
+						alarmTxt = "🔊 در حال پخش!"
+					}
+					actorName := html.EscapeString(manager.State.GetLastActor())
+					msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("📊 <b>وضعیت سیستم:</b> %s\n🔊 <b>آژیر:</b> %s\n👤 <b>آخرین تغییر:</b> %s", statusTxt, alarmTxt, actorName))
+					msg.ParseMode = "HTML"
+					_, _ = bot.Send(msg)
+					cbText = "وضعیت ارسال شد"
+				case "status":
+					cbText = "در حال ضبط ویدیو ۱۵ ثانیه‌ای..."
+					go onDemand(chatID)
+				case "play_alarm":
+					manager.TriggerAlarm(actor)
+					cbText = "آژیر فعال شد 🔊"
+				case "stop_alarm":
+					manager.StopAlarm(actor)
+					cbText = "آژیر متوقف شد 🔇"
+				case "quick_settings":
+					t.sendQuickSettingsMenu(chatID)
+					cbText = "منوی تنظیمات باز شد"
+				case "toggle_startup_sms":
+					manager.ToggleStartupSMS(actor)
+					t.sendQuickSettingsMenu(chatID)
+					cbText = "تغییر انجام شد"
+				case "toggle_startup_bot":
+					manager.ToggleStartupBot(actor)
+					t.sendQuickSettingsMenu(chatID)
+					cbText = "تغییر انجام شد"
+				case "toggle_silent":
+					manager.ToggleSilentDetection(actor)
+					t.sendQuickSettingsMenu(chatID)
+					cbText = "تغییر انجام شد"
+				case "night_confirm_home":
+					manager.ConfirmNightHome(actor)
+					cbText = "تایید حضور ثبت شد ✅"
+				case "night_confirm_intruder":
+					manager.ConfirmNightIntruder(actor)
+					cbText = "هشدار کامل فعال شد 🚨"
 				}
-				actor := state.GetLastActor()
-				if actor == "" {
-					actor = "نامشخص (احتمالاً ری‌استارت شده)"
-				}
-				callback.Text = "وضعیت دریافت شد"
-				t.SendMarkdownMessage(fmt.Sprintf("📊 **وضعیت سیستم:** %s\n👤 **آخرین تغییر توسط:** %s", statusTxt, actor))
-
-			case "status":
-				callback.Text = "در حال دریافت فیلم..."
-				go onDemand(update.CallbackQuery.Message.Chat.ID)
-			case "play_alarm":
-				callback.Text = "فرمان آژیر صادر شد!"
-				t.SendMarkdownMessage("🔊 **آژیر خطر فعال شد!**")
-			}
-			t.bot.Request(callback)
+				_, _ = bot.Request(tgbotapi.NewCallback(cbID, cbText))
+			}()
 			continue
 		}
 
-		// بخش مربوط به پیام‌های متنی و دستورات
 		if update.Message != nil {
 			if !t.isAuthorized(update.Message.Chat.ID) {
 				continue
 			}
 
-			text := strings.ToLower(update.Message.Text)
+			chatID := update.Message.Chat.ID
+			text := strings.TrimSpace(update.Message.Text)
+			lowerText := strings.ToLower(text)
 
-			// ثبت پترن جدید از راه دور
-			if update.Message.IsCommand() && update.Message.Command() == "setpattern" {
-				code := update.Message.CommandArguments()
-				if code == "" {
-					t.SendMarkdownMessage("❌ لطفاً کد پترن را وارد کنید. مثال:\n`/setpattern k3j5g7f9`")
-					continue
-				}
-
-				err := UpdateEnvFile("SMS_PATTERN_CODE", code)
-				if err != nil {
-					t.SendMarkdownMessage("❌ خطا در ذخیره فایل تنظیمات: " + err.Error())
-				} else {
-					t.SendMarkdownMessage(fmt.Sprintf("✅ کد پترن با موفقیت به `%s` تغییر یافت و سیستم پیامک روی حالت ارسال سریع تنظیم شد!", code))
+			if update.Message.IsCommand() {
+				switch update.Message.Command() {
+				case "start", "menu":
+					go t.SendControlMenu()
+				case "setpattern":
+					code := strings.TrimSpace(update.Message.CommandArguments())
+					if code == "" {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, "❌ لطفاً کد پترن را وارد کنید. مثال:\n/setpattern k3j5g7f9"))
+						continue
+					}
+					if err := core.UpdateEnvKey("SMS_PATTERN_CODE", code); err != nil {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, "❌ خطا در ذخیره: "+err.Error()))
+					} else {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, fmt.Sprintf("✅ کد پترن پیامک به %s تغییر یافت.", code)))
+					}
+				case "setstartupmsg":
+					newMsg := strings.TrimSpace(update.Message.CommandArguments())
+					if newMsg == "" {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, "❌ لطفاً متن جدید را بنویسید. مثال:\n/setstartupmsg دوربین منزل روشن شد."))
+						continue
+					}
+					if err := core.UpdateEnvKey("STARTUP_MESSAGE", newMsg); err != nil {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, "❌ خطا در ذخیره: "+err.Error()))
+					} else {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, "✅ متن پیام شروع به کار با موفقیت تغییر یافت:\n"+newMsg))
+					}
 				}
 				continue
 			}
 
-			if update.Message.Command() == "start" || text == "منو" {
-				t.SendControlMenu()
+			if lowerText == "منو" || lowerText == "menu" {
+				go t.SendControlMenu()
 			}
 		}
 	}
-}
-
-func (t *TelegramService) SendControlMenu() {
-	t.mu.Lock()
-	if !t.isConnected {
-		t.mu.Unlock()
-		return
-	}
-	t.mu.Unlock()
-
-	for _, chatID := range t.chatIDs {
-		msg := tgbotapi.NewMessage(chatID, "🛡 **کنترل پنل SentryGo**\nفرمان مورد نظر را انتخاب کنید:")
-		msg.ParseMode = "Markdown"
-		keyboard := tgbotapi.NewInlineKeyboardMarkup(
-			tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData("🔴 فعال کردن (Arm)", "arm"),
-				tgbotapi.NewInlineKeyboardButtonData("🟢 غیرفعال کردن (Disarm)", "disarm"),
-			),
-			tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData("❓ وضعیت فعلی سیستم", "check_state"), // دکمه جدید
-				tgbotapi.NewInlineKeyboardButtonData("📸🎥 عکس زنده", "status"),
-			),
-		)
-		msg.ReplyMarkup = keyboard
-		t.bot.Send(msg)
-	}
-}
-
-// UpdateEnvFile فایل کانفیگ را می‌خواند و مقدار جدید را جایگزین می‌کند
-func UpdateEnvFile(key, newValue string) error {
-	filePath := ".env"
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return err // اگر فایل نبود خطا می‌دهد
-	}
-
-	lines := strings.Split(string(data), "\n")
-	found := false
-	for i, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), key+"=") {
-			lines[i] = key + "=" + newValue
-			found = true
-			break
-		}
-	}
-
-	if !found {
-		lines = append(lines, key+"="+newValue)
-	}
-
-	output := strings.Join(lines, "\n")
-	return os.WriteFile(filePath, []byte(output), 0644)
-}
-
-// ارسال ویدیو به یک شخص خاص (کسی که دکمه را زده)
-func (t *TelegramService) SendVideoToUser(chatID int64, videoPath string, isManual bool) error {
-	t.mu.Lock()
-	if !t.isConnected {
-		t.mu.Unlock()
-		return fmt.Errorf("telegram not connected")
-	}
-	t.mu.Unlock()
-
-	video := tgbotapi.NewVideo(chatID, tgbotapi.FilePath(videoPath))
-	if isManual {
-		video.Caption = "🎥 ویدیوی درخواستی لحظه‌ای دوربین"
-	} else {
-		video.Caption = "🚨 فوری: شخص رویت شد!\n🕒 زمان: " + time.Now().Format("15:04:05")
-	}
-
-	_, err := t.bot.Send(video)
-	return err
 }

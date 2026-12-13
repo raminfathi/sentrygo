@@ -3,7 +3,9 @@ package notify
 import (
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -16,11 +18,26 @@ import (
 type BaleService struct {
 	bot         *tgbotapi.BotAPI
 	chatIDs     []int64
-	cooldown    time.Duration
-	lastSent    time.Time
-	mu          sync.Mutex
-	Queue       chan []string
+	mu          sync.RWMutex
+	queue       chan photoJob
 	isConnected bool
+}
+
+func NewBaleService(token string, chatIDs []int64) *BaleService {
+	svc := &BaleService{
+		chatIDs: chatIDs,
+		queue:   make(chan photoJob, 50),
+	}
+	if strings.TrimSpace(token) != "" {
+		go svc.connectLoop(token)
+	}
+	return svc
+}
+
+func (b *BaleService) IsConnected() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.isConnected && b.bot != nil
 }
 
 func (b *BaleService) isAuthorized(id int64) bool {
@@ -32,282 +49,438 @@ func (b *BaleService) isAuthorized(id int64) bool {
 	return false
 }
 
-func NewBaleService(token string, chatIDs []int64, cooldown time.Duration) *BaleService {
-	svc := &BaleService{
-		chatIDs:  chatIDs,
-		cooldown: cooldown,
-		Queue:    make(chan []string, 50),
-	}
-	go svc.connectLoop(token)
-	return svc
-}
-
 func (b *BaleService) connectLoop(token string) {
-	client := &http.Client{}
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   15 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 65 * time.Second,
+		},
+		Timeout: 75 * time.Second,
+	}
 	baleEndpoint := "https://tapi.bale.ai/bot%s/%s"
 
 	for {
 		bot, err := tgbotapi.NewBotAPIWithClient(token, baleEndpoint, client)
 		if err == nil {
-			log.Printf("Authorized on Bale account: %s", bot.Self.UserName)
+			log.Printf("✅ Authorized on Bale account: @%s", bot.Self.UserName)
 			b.mu.Lock()
 			b.bot = bot
 			b.isConnected = true
 			b.mu.Unlock()
+
 			go b.startWorker()
 			b.SendControlMenu()
 			return
 		}
-		log.Printf("Bale Network down, retrying in 10s...")
+		log.Printf("⚠️ Bale connection failed (%v), retrying in 10s...", err)
 		time.Sleep(10 * time.Second)
 	}
 }
 
-func (b *BaleService) QueueAlert(imagePaths []string) {
-	b.mu.Lock()
-	if time.Since(b.lastSent) < b.cooldown {
-		b.mu.Unlock()
+func (b *BaleService) QueuePhotos(imagePaths []string, caption string) {
+	if len(imagePaths) == 0 {
 		return
 	}
-	b.lastSent = time.Now()
-	b.mu.Unlock()
-
+	job := photoJob{
+		paths:   append([]string(nil), imagePaths...),
+		caption: caption,
+	}
 	select {
-	case b.Queue <- imagePaths:
+	case b.queue <- job:
 	default:
+		log.Println("⚠️ Bale alert queue is full.")
 	}
 }
 
 func (b *BaleService) startWorker() {
-	for paths := range b.Queue {
-		for {
-			err := b.sendAlbum(paths)
+	for job := range b.queue {
+		b.deliverJobPerChat(job)
+	}
+}
+
+func (b *BaleService) deliverJobPerChat(job photoJob) {
+	if !b.IsConnected() || len(job.paths) == 0 {
+		return
+	}
+
+	alertKeyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🎥 دریافت فیلم لحظه‌ای", "status"),
+			tgbotapi.NewInlineKeyboardButtonData("🔊 پخش آژیر خطر", "play_alarm"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔇 قطع آژیر", "stop_alarm"),
+			tgbotapi.NewInlineKeyboardButtonData("🟢 غیرفعال کردن", "disarm"),
+		),
+	)
+
+	for _, chatID := range b.chatIDs {
+		for attempt := 1; attempt <= 3; attempt++ {
+			err := b.sendPhotosToChat(chatID, job.paths, job.caption, alertKeyboard)
 			if err == nil {
 				break
 			}
 			if strings.Contains(err.Error(), "no such file") {
 				break
 			}
-			time.Sleep(10 * time.Second)
+			log.Printf("Bale send attempt %d/3 failed for chat %d: %v", attempt, chatID, err)
+			time.Sleep(5 * time.Second)
 		}
 	}
 }
 
-func (b *BaleService) sendAlbum(imagePaths []string) error {
-	if len(imagePaths) == 0 {
-		return nil
+func (b *BaleService) sendPhotosToChat(chatID int64, imagePaths []string, caption string, keyboard tgbotapi.InlineKeyboardMarkup) error {
+	b.mu.RLock()
+	bot := b.bot
+	b.mu.RUnlock()
+	if bot == nil {
+		return fmt.Errorf("bale not connected")
 	}
 
-	// دکمه‌های عملیاتی برای بله
-	alertKeyboard := tgbotapi.NewInlineKeyboardMarkup(
-		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("📷 دریافت عکس زنده", "status"),
-			tgbotapi.NewInlineKeyboardButtonData("🔊 پخش آژیر خطر", "play_alarm"),
-		),
-	)
+	if len(imagePaths) == 1 {
+		photo := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(imagePaths[0]))
+		photo.Caption = caption
+		photo.ReplyMarkup = keyboard
+		_, err := bot.Send(photo)
+		return err
+	}
+
+	var mediaGroup []interface{}
+	for i, path := range imagePaths {
+		p := tgbotapi.NewInputMediaPhoto(tgbotapi.FilePath(path))
+		if i == 0 {
+			p.Caption = caption
+		}
+		mediaGroup = append(mediaGroup, p)
+	}
+
+	msg := tgbotapi.MediaGroupConfig{ChatID: chatID, Media: mediaGroup}
+	if _, err := bot.SendMediaGroup(msg); err != nil {
+		return err
+	}
+
+	actionMsg := tgbotapi.NewMessage(chatID, "فرمان عملیاتی برای تصاویر بالا:")
+	actionMsg.ReplyMarkup = keyboard
+	_, _ = bot.Send(actionMsg)
+	return nil
+}
+
+func (b *BaleService) SendVideoAlert(videoPath string) error {
+	b.mu.RLock()
+	bot := b.bot
+	connected := b.isConnected
+	b.mu.RUnlock()
+	if !connected || bot == nil {
+		return fmt.Errorf("bale not connected")
+	}
 
 	var lastErr error
 	for _, chatID := range b.chatIDs {
-		// حالت عکس تکی
-		if len(imagePaths) == 1 {
-			photo := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(imagePaths[0]))
-			photo.Caption = "🚨 فوری: یک شخص رویت شد!\n🕒 زمان: " + time.Now().Format("2006-01-02 15:04:05")
-			photo.ReplyMarkup = alertKeyboard // چسباندن دکمه به عکس
-
-			if _, err := b.bot.Send(photo); err != nil {
-				lastErr = err
-			}
-			continue
-		}
-
-		// حالت آلبوم (چند عکس)
-		var mediaGroup []interface{}
-		for i, path := range imagePaths {
-			photo := tgbotapi.NewInputMediaPhoto(tgbotapi.FilePath(path))
-			if i == 0 {
-				photo.Caption = "📸 تصاویر تکمیلی\n🕒 زمان: " + time.Now().Format("2006-01-02 15:04:05")
-			}
-			mediaGroup = append(mediaGroup, photo)
-		}
-
-		msg := tgbotapi.MediaGroupConfig{ChatID: chatID, Media: mediaGroup}
-		if _, err := b.bot.SendMediaGroup(msg); err != nil {
+		video := tgbotapi.NewVideo(chatID, tgbotapi.FilePath(videoPath))
+		video.Caption = fmt.Sprintf("🎥 ویدیو هشدار ورود غیرمجاز (با صدا)\n🕒 زمان: %s", time.Now().Format("2006-01-02 15:04:05"))
+		if _, err := bot.Send(video); err != nil {
 			lastErr = err
-		}
-
-		// ارسال پیام دکمه‌دار بعد از آلبوم
-		if lastErr == nil {
-			actionMsg := tgbotapi.NewMessage(chatID, "فرمان عملیاتی برای تصاویر بالا:")
-			actionMsg.ReplyMarkup = alertKeyboard
-			b.bot.Send(actionMsg)
 		}
 	}
 	return lastErr
 }
 
-func (b *BaleService) SendVideo(videoPath string) {
-	b.mu.Lock()
-	if !b.isConnected {
-		b.mu.Unlock()
-		return
+func (b *BaleService) SendVideoToUser(chatID int64, videoPath string, isManual bool) error {
+	b.mu.RLock()
+	bot := b.bot
+	connected := b.isConnected
+	b.mu.RUnlock()
+	if !connected || bot == nil {
+		return fmt.Errorf("bale not connected")
 	}
-	b.mu.Unlock()
 
-	for _, chatID := range b.chatIDs {
-		video := tgbotapi.NewVideo(chatID, tgbotapi.FilePath(videoPath))
-		video.Caption = "🎥 SentryGo Bale Video Alert"
-		b.bot.Send(video)
+	video := tgbotapi.NewVideo(chatID, tgbotapi.FilePath(videoPath))
+	if isManual {
+		video.Caption = "🎥 ویدیوی درخواستی لحظه‌ای دوربین (با صدا)\n🕒 " + time.Now().Format("15:04:05")
+	} else {
+		video.Caption = "🚨 فوری: شخص رویت شد!\n🕒 زمان: " + time.Now().Format("15:04:05")
 	}
+
+	_, err := bot.Send(video)
+	return err
 }
 
 func (b *BaleService) SendMessage(text string) {
-	b.mu.Lock()
-	if !b.isConnected {
-		b.mu.Unlock()
+	b.mu.RLock()
+	bot := b.bot
+	connected := b.isConnected
+	b.mu.RUnlock()
+	if !connected || bot == nil {
 		return
 	}
-	b.mu.Unlock()
 
 	for _, chatID := range b.chatIDs {
 		msg := tgbotapi.NewMessage(chatID, text)
-		b.bot.Send(msg)
+		_, _ = bot.Send(msg)
 	}
 }
 
-func (b *BaleService) StartListening(state *core.SystemState, onDemand func(chatID int64)) {
+func (b *BaleService) SendAlarmAlert(text string) {
+	b.mu.RLock()
+	bot := b.bot
+	connected := b.isConnected
+	b.mu.RUnlock()
+	if !connected || bot == nil {
+		return
+	}
+
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔇 قطع کردن آژیر", "stop_alarm"),
+			tgbotapi.NewInlineKeyboardButtonData("🎥 دریافت فیلم زنده", "status"),
+		),
+	)
+
+	for _, chatID := range b.chatIDs {
+		msg := tgbotapi.NewMessage(chatID, text)
+		msg.ReplyMarkup = kb
+		_, _ = bot.Send(msg)
+	}
+}
+
+func (b *BaleService) SendNightCheck(imagePath, caption string) {
+	b.mu.RLock()
+	bot := b.bot
+	connected := b.isConnected
+	b.mu.RUnlock()
+	if !connected || bot == nil {
+		return
+	}
+
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("✅ بله، خودم هستم (لغو)", "night_confirm_home"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🚨 خیر! هشدار کامل بده", "night_confirm_intruder"),
+		),
+	)
+
+	for _, chatID := range b.chatIDs {
+		if imagePath != "" {
+			photo := tgbotapi.NewPhoto(chatID, tgbotapi.FilePath(imagePath))
+			photo.Caption = caption
+			photo.ReplyMarkup = kb
+			if _, err := bot.Send(photo); err == nil {
+				continue
+			}
+		}
+		msg := tgbotapi.NewMessage(chatID, caption)
+		msg.ReplyMarkup = kb
+		_, _ = bot.Send(msg)
+	}
+}
+
+func (b *BaleService) SendControlMenu() {
+	b.mu.RLock()
+	bot := b.bot
+	connected := b.isConnected
+	b.mu.RUnlock()
+	if !connected || bot == nil {
+		return
+	}
+
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔴 فعال کردن (Arm)", "arm"),
+			tgbotapi.NewInlineKeyboardButtonData("🟢 غیرفعال کردن (Disarm)", "disarm"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("❓ وضعیت سیستم", "check_state"),
+			tgbotapi.NewInlineKeyboardButtonData("🎥 فیلم زنده (۱۵ ثانیه)", "status"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔊 پخش آژیر", "play_alarm"),
+			tgbotapi.NewInlineKeyboardButtonData("🔇 قطع آژیر", "stop_alarm"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("⚙️ تنظیمات سریع (پیام شروع / بی‌صدا)", "quick_settings"),
+		),
+	)
+
+	for _, chatID := range b.chatIDs {
+		msg := tgbotapi.NewMessage(chatID, "🛡 کنترل پنل SentryGo (بله)\nفرمان مورد نظر را انتخاب کنید:")
+		msg.ReplyMarkup = keyboard
+		_, _ = bot.Send(msg)
+	}
+}
+
+func (b *BaleService) sendQuickSettingsMenu(chatID int64) {
+	b.mu.RLock()
+	bot := b.bot
+	b.mu.RUnlock()
+	if bot == nil {
+		return
+	}
+
+	smsOn := strings.ToLower(strings.TrimSpace(os.Getenv("STARTUP_SMS_ENABLED"))) != "false"
+	botOn := strings.ToLower(strings.TrimSpace(os.Getenv("STARTUP_BOT_NOTIFY"))) != "false"
+	silentOn := strings.ToLower(strings.TrimSpace(os.Getenv("SILENT_DETECTION"))) == "true"
+
+	badge := func(v bool) string {
+		if v {
+			return "✅"
+		}
+		return "❌"
+	}
+
+	kb := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s پیامک شروع به کار", badge(smsOn)), "toggle_startup_sms"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s پیام ربات شروع به کار", badge(botOn)), "toggle_startup_bot"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData(fmt.Sprintf("%s تشخیص بی‌صدا (Silent)", badge(silentOn)), "toggle_silent"),
+		),
+	)
+
+	msg := tgbotapi.NewMessage(chatID, "⚙️ تنظیمات سریع\nبرای تغییر هر گزینه کلیک کنید.\nبرای تغییر متن پیام شروع به کار بفرستید:\n/setstartupmsg متن دلخواه شما")
+	msg.ReplyMarkup = kb
+	_, _ = bot.Send(msg)
+}
+
+func (b *BaleService) StartListening(manager *Manager, onDemand func(chatID int64)) {
 	for {
-		b.mu.Lock()
-		ready := b.isConnected
-		b.mu.Unlock()
-		if ready {
+		if b.IsConnected() {
 			break
 		}
 		time.Sleep(2 * time.Second)
 	}
 
+	b.mu.RLock()
+	bot := b.bot
+	b.mu.RUnlock()
+
 	u := tgbotapi.NewUpdate(0)
 	u.Timeout = 60
-	updates := b.bot.GetUpdatesChan(u)
+	updates := bot.GetUpdatesChan(u)
 
 	for update := range updates {
 		if update.CallbackQuery != nil {
-			if !b.isAuthorized(update.CallbackQuery.Message.Chat.ID) { // در صورت نیاز b یا t
+			if update.CallbackQuery.Message == nil || !b.isAuthorized(update.CallbackQuery.Message.Chat.ID) {
 				continue
 			}
-			callback := tgbotapi.NewCallback(update.CallbackQuery.ID, "")
 
-			// استخراج نام کاربر بله
-			userName := update.CallbackQuery.From.FirstName
-			if update.CallbackQuery.From.LastName != "" {
-				userName += " " + update.CallbackQuery.From.LastName
+			chatID := update.CallbackQuery.Message.Chat.ID
+			cbID := update.CallbackQuery.ID
+			data := update.CallbackQuery.Data
+
+			userName := strings.TrimSpace(update.CallbackQuery.From.FirstName + " " + update.CallbackQuery.From.LastName)
+			if userName == "" {
+				userName = "کاربر بله"
 			}
+			actor := userName + " (بله)"
 
-			switch update.CallbackQuery.Data {
-			case "arm":
-				state.Arm(userName)
-				callback.Text = "سیستم مسلح شد! 🔴"
-				b.SendMessage(fmt.Sprintf("🔴 سیستم امنیتی توسط **%s** (بله) **فعال** شد.", userName))
-
-			case "disarm":
-				state.Disarm(userName)
-				callback.Text = "سیستم غیرفعال شد! 🟢"
-				b.SendMessage(fmt.Sprintf("🟢 سیستم امنیتی توسط **%s** (بله) **غیرفعال** شد.", userName))
-
-			case "check_state":
-				statusTxt := "🟢 غیرفعال (Disarmed)"
-				if state.IsArmed() {
-					statusTxt = "🔴 فعال (Armed)"
+			go func() {
+				cbText := "انجام شد"
+				switch data {
+				case "arm":
+					manager.ArmSystem(actor)
+					cbText = "سیستم مسلح شد 🔴"
+				case "disarm":
+					manager.DisarmSystem(actor)
+					cbText = "سیستم غیرفعال شد 🟢"
+				case "check_state":
+					statusTxt := "🟢 غیرفعال (Disarmed)"
+					if manager.State.IsArmed() {
+						statusTxt = "🔴 فعال (Armed)"
+					}
+					alarmTxt := "خاموش"
+					if manager.Alarm != nil && manager.Alarm.IsPlaying() {
+						alarmTxt = "🔊 در حال پخش!"
+					}
+					msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("📊 وضعیت سیستم: %s\n🔊 آژیر: %s\n👤 آخرین تغییر: %s", statusTxt, alarmTxt, manager.State.GetLastActor()))
+					_, _ = bot.Send(msg)
+					cbText = "وضعیت ارسال شد"
+				case "status":
+					cbText = "در حال ضبط ویدیو ۱۵ ثانیه‌ای..."
+					go onDemand(chatID)
+				case "play_alarm":
+					manager.TriggerAlarm(actor)
+					cbText = "آژیر فعال شد 🔊"
+				case "stop_alarm":
+					manager.StopAlarm(actor)
+					cbText = "آژیر متوقف شد 🔇"
+				case "quick_settings":
+					b.sendQuickSettingsMenu(chatID)
+					cbText = "منوی تنظیمات باز شد"
+				case "toggle_startup_sms":
+					manager.ToggleStartupSMS(actor)
+					b.sendQuickSettingsMenu(chatID)
+					cbText = "تغییر انجام شد"
+				case "toggle_startup_bot":
+					manager.ToggleStartupBot(actor)
+					b.sendQuickSettingsMenu(chatID)
+					cbText = "تغییر انجام شد"
+				case "toggle_silent":
+					manager.ToggleSilentDetection(actor)
+					b.sendQuickSettingsMenu(chatID)
+					cbText = "تغییر انجام شد"
+				case "night_confirm_home":
+					manager.ConfirmNightHome(actor)
+					cbText = "تایید حضور ثبت شد ✅"
+				case "night_confirm_intruder":
+					manager.ConfirmNightIntruder(actor)
+					cbText = "هشدار کامل فعال شد 🚨"
 				}
-				actor := state.GetLastActor()
-				if actor == "" {
-					actor = "نامشخص (احتمالاً ری‌استارت شده)"
-				}
-				callback.Text = "وضعیت دریافت شد"
-				b.SendMessage(fmt.Sprintf("📊 **وضعیت سیستم:** %s\n👤 **آخرین تغییر توسط:** %s", statusTxt, actor))
-
-			case "status":
-				callback.Text = "در حال دریافت فیلم..."
-				// فراخوانی تابع دریافت وضعیت
-				go onDemand(update.CallbackQuery.Message.Chat.ID)
-			}
-
-			b.bot.Request(callback)
+				_, _ = bot.Request(tgbotapi.NewCallback(cbID, cbText))
+			}()
 			continue
 		}
 
-		// پردازش پیام‌های متنی و دستورات
 		if update.Message != nil {
 			if !b.isAuthorized(update.Message.Chat.ID) {
 				continue
 			}
-			text := strings.ToLower(update.Message.Text)
 
-			// تنظیم پترن جدید از داخل بله
-			if update.Message.IsCommand() && update.Message.Command() == "setpattern" {
-				code := update.Message.CommandArguments()
-				if code == "" {
-					b.SendMessage("❌ لطفاً کد پترن را وارد کنید. مثال:\n/setpattern k3j5g7f9")
-					continue
-				}
+			chatID := update.Message.Chat.ID
+			text := strings.TrimSpace(update.Message.Text)
+			lowerText := strings.ToLower(text)
 
-				// دقت کن که تابع UpdateEnvFile در پکیج notify و در فایل تلگرام تعریف شده
-				// پس نیازی نیست دوباره اینجا تعریفش کنیم و مستقیم قابل استفاده است
-				err := UpdateEnvFile("SMS_PATTERN_CODE", code)
-				if err != nil {
-					b.SendMessage("❌ خطا در ذخیره فایل تنظیمات: " + err.Error())
-				} else {
-					b.SendMessage(fmt.Sprintf("✅ کد پترن با موفقیت به `%s` تغییر یافت!", code))
+			if update.Message.IsCommand() {
+				switch update.Message.Command() {
+				case "start", "menu":
+					go b.SendControlMenu()
+				case "setpattern":
+					code := strings.TrimSpace(update.Message.CommandArguments())
+					if code == "" {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, "❌ لطفاً کد پترن را وارد کنید. مثال:\n/setpattern k3j5g7f9"))
+						continue
+					}
+					if err := core.UpdateEnvKey("SMS_PATTERN_CODE", code); err != nil {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, "❌ خطا در ذخیره: "+err.Error()))
+					} else {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, fmt.Sprintf("✅ کد پترن پیامک به %s تغییر یافت.", code)))
+					}
+				case "setstartupmsg":
+					newMsg := strings.TrimSpace(update.Message.CommandArguments())
+					if newMsg == "" {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, "❌ لطفاً متن جدید را بنویسید. مثال:\n/setstartupmsg دوربین منزل روشن شد."))
+						continue
+					}
+					if err := core.UpdateEnvKey("STARTUP_MESSAGE", newMsg); err != nil {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, "❌ خطا در ذخیره: "+err.Error()))
+					} else {
+						_, _ = bot.Send(tgbotapi.NewMessage(chatID, "✅ متن پیام شروع به کار با موفقیت تغییر یافت:\n"+newMsg))
+					}
 				}
 				continue
 			}
 
-			if update.Message.Command() == "start" || text == "منو" {
-				b.SendControlMenu()
+			if lowerText == "منو" || lowerText == "menu" {
+				go b.SendControlMenu()
 			}
 		}
 	}
-}
-
-func (b *BaleService) SendControlMenu() {
-	b.mu.Lock()
-	if !b.isConnected {
-		b.mu.Unlock()
-		return
-	}
-	b.mu.Unlock()
-
-	for _, chatID := range b.chatIDs {
-		msg := tgbotapi.NewMessage(chatID, "🛡 **کنترل پنل SentryGo (بله)**\nوضعیت را انتخاب کنید:")
-		keyboard := tgbotapi.NewInlineKeyboardMarkup(
-			tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData("🔴 فعال کردن (Arm)", "arm"),
-				tgbotapi.NewInlineKeyboardButtonData("🟢 غیرفعال کردن (Disarm)", "disarm"),
-			),
-			tgbotapi.NewInlineKeyboardRow(
-				tgbotapi.NewInlineKeyboardButtonData("❓ وضعیت فعلی سیستم", "check_state"), // دکمه جدید
-				tgbotapi.NewInlineKeyboardButtonData("📸🎥 عکس زنده", "status"),
-			),
-		)
-		msg.ReplyMarkup = keyboard
-		b.bot.Send(msg)
-	}
-}
-
-func (b *BaleService) SendVideoToUser(chatID int64, videoPath string, isManual bool) error {
-	b.mu.Lock()
-	if !b.isConnected {
-		b.mu.Unlock()
-		return fmt.Errorf("telegram not connected")
-	}
-	b.mu.Unlock()
-
-	video := tgbotapi.NewVideo(chatID, tgbotapi.FilePath(videoPath))
-	if isManual {
-		video.Caption = "🎥 ویدیوی درخواستی لحظه‌ای دوربین"
-	} else {
-		video.Caption = "🚨 فوری: شخص رویت شد!\n🕒 زمان: " + time.Now().Format("15:04:05")
-	}
-
-	_, err := b.bot.Send(video)
-	return err
 }

@@ -20,9 +20,12 @@ import (
 )
 
 func main() {
-	log.Println("Starting SentryGo Security System...")
+	core.SetupLogger()
+	log.Println("🛡 Starting SentryGo Security System...")
 
 	cfg := config.Load()
+
+	// Build main RTSP URL (with URL-encoded password)
 	encodedPass := url.QueryEscape(cfg.CameraPass)
 	rtspURL := fmt.Sprintf("rtsp://%s:%s@%s:554/Streaming/Channels/101",
 		cfg.CameraUser,
@@ -30,39 +33,52 @@ func main() {
 		cfg.CameraIP,
 	)
 
-	recPath := cfg.RecordingPath
-	if recPath == "" {
-		recPath = "./archive/records"
-	}
-	core.StartContinuousRecording(rtspURL, recPath)
-	core.StartAutoCleanup(recPath, cfg.RetentionDays)
-	systemState := core.NewSystemState()
-	systemState.Arm("سیستم (راه‌اندازی اولیه)") // پاس دادن مقدار پیش‌فرض
+	// Start 24/7 continuous recording (with AAC audio) and full auto-cleanup
+	core.StartContinuousRecording(rtspURL, cfg.RecordingPath)
+	core.StartAutoCleanup(cfg.RecordingPath, "archive", cfg.RetentionDays)
 
+	// Persistent system state (preserves Armed/Disarmed across restarts/power cuts)
+	systemState := core.NewSystemState()
+
+	// Manjaro host audio alarm & Home Presence (Night Guard)
+	alarmService := core.NewAlarmService(cfg.AlarmSoundPath)
+	presenceService := core.NewPresenceService()
+
+	// AI Face Detector
 	faceDetector, err := vision.NewFaceDetector("cascade/facefinder")
 	if err != nil {
-		log.Fatalf("Failed to initialize Face Detector: %v", err)
+		log.Printf("⚠️ Face Detector failed to load (%v). Continuing without face verification.", err)
 	}
 
-	// راه‌اندازی تلگرام
-	telegramService := notify.NewTelegramService(cfg.TelegramBotToken, cfg.TelegramProxy, cfg.TelegramChatIDs, 60*time.Second)
+	// Notification Services
+	var telegramService *notify.TelegramService
+	if cfg.TelegramBotToken != "" {
+		telegramService = notify.NewTelegramService(cfg.TelegramBotToken, cfg.TelegramProxy, cfg.TelegramChatIDs)
+	} else {
+		log.Println("INFO: Telegram bot token not provided.")
+	}
 
-	// راه‌اندازی بله
 	var baleService *notify.BaleService
 	if cfg.BaleBotToken != "" {
-		baleService = notify.NewBaleService(cfg.BaleBotToken, cfg.BaleChatIDs, 60*time.Second)
+		baleService = notify.NewBaleService(cfg.BaleBotToken, cfg.BaleChatIDs)
 	} else {
-		log.Println("Bale bot token not provided, running with Telegram only.")
+		log.Println("INFO: Bale bot token not provided.")
 	}
 
-	// راه‌اندازی پیامک
-	var smsService *notify.SMSService
-	if len(cfg.SMSAccounts) > 0 {
-		smsService = notify.NewSMSService(cfg.SMSAccounts)
-		smsService.SendStartupMessage()
-	} else {
-		log.Println("SMS config missing. Running without SMS/Call support.")
-	}
+	smsService := notify.NewSMSService(cfg.SMSAccounts, 3*time.Minute)
+
+	alertCooldown := time.Duration(cfg.AlertCooldownSeconds) * time.Second
+	notifyManager := notify.NewManager(
+		systemState,
+		alarmService,
+		telegramService,
+		baleService,
+		smsService,
+		alertCooldown,
+	)
+
+	// Send startup SMS / Bot messages if enabled
+	notifyManager.SendStartupNotifications()
 
 	mediaService := media.NewService(cfg.CameraIP, cfg.CameraUser, cfg.CameraPass)
 
@@ -71,38 +87,36 @@ func main() {
 		cfg.CameraUser,
 		cfg.CameraPass,
 		systemState,
+		presenceService,
 		mediaService,
-		telegramService,
-		baleService,
-		smsService,
+		notifyManager,
 		faceDetector,
 	)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// --- توابع اختصاصی برای درخواست فیلم لحظه‌ای ---
-	// افزایش زمان ضبط از 5 به 25 ثانیه برای پوشش کامل اتفاقات
+	// Start Wi-Fi Home Presence monitor
+	presenceService.StartMonitor(ctx)
 
+	// On-demand 15-second video+audio clip handlers for Telegram & Bale
 	onDemandTelegram := func(chatID int64) {
 		log.Printf("Telegram on-demand video requested by ChatID: %d", chatID)
 		go func() {
-			// سیستم ضد-کرش: اگر خطایی پیش آمد برنامه بسته نشود
 			defer func() {
 				if r := recover(); r != nil {
-					log.Println("Recovered from panic in onDemandTelegram:", r)
+					log.Println("Recovered in onDemandTelegram:", r)
 				}
 			}()
-
-			videoPath, err := media.RecordVideo(cfg.CameraIP, cfg.CameraUser, cfg.CameraPass, 10)
+			videoPath, err := media.RecordVideo(cfg.CameraIP, cfg.CameraUser, cfg.CameraPass, 15)
 			if err != nil {
-				log.Println("Error recording video:", err)
+				log.Println("Error recording on-demand video:", err)
 				return
 			}
 			defer os.Remove(videoPath)
-
-			// ارسال فیلم فقط به کاربری که درخواست داده با کپشن اختصاصی
-			telegramService.SendVideoToUser(chatID, videoPath, true)
+			if telegramService != nil {
+				_ = telegramService.SendVideoToUser(chatID, videoPath, true)
+			}
 		}()
 	}
 
@@ -111,67 +125,51 @@ func main() {
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
-					log.Println("Recovered from panic in onDemandBale:", r)
+					log.Println("Recovered in onDemandBale:", r)
 				}
 			}()
-
-			videoPath, err := media.RecordVideo(cfg.CameraIP, cfg.CameraUser, cfg.CameraPass, 10)
+			videoPath, err := media.RecordVideo(cfg.CameraIP, cfg.CameraUser, cfg.CameraPass, 15)
 			if err != nil {
-				log.Println("Error recording video:", err)
+				log.Println("Error recording on-demand video:", err)
 				return
 			}
 			defer os.Remove(videoPath)
-
 			if baleService != nil {
-				baleService.SendVideoToUser(chatID, videoPath, true)
+				_ = baleService.SendVideoToUser(chatID, videoPath, true)
 			}
 		}()
 	}
 
-	go telegramService.StartListening(systemState, onDemandTelegram)
+	if telegramService != nil {
+		go telegramService.StartListening(notifyManager, onDemandTelegram)
+	}
 	if baleService != nil {
-		go baleService.StartListening(systemState, onDemandBale)
+		go baleService.StartListening(notifyManager, onDemandBale)
 	}
 
-	webPort := os.Getenv("WEB_PORT")
-	if webPort == "" {
-		webPort = ":8080"
-	}
-	webServer := web.NewServer(webPort,
-		// تابع خواندن وضعیت فعلی
-		func() bool { return systemState.IsArmed() },
-
-		// تابع تغییر وضعیت دزدگیر از روی وب
-		func() bool {
-			currentState := systemState.IsArmed()
-			newState := !currentState
-
-			// تعیین منبع تغییر دهنده
-			source := "داشبورد وب (Admin Panel)"
-
-			if newState {
-				systemState.Arm(source) // استفاده از تابع جدید با ورودی نام
-				msg := fmt.Sprintf("🔴 سیستم امنیتی توسط **%s** **فعال** شد.", source)
-				telegramService.SendMarkdownMessage(msg)
-				// baleService.SendMessage(msg) // اگر ربات بله هم فعال است، این خط را از کامنت در بیاورید
-			} else {
-				systemState.Disarm(source) // استفاده از تابع جدید با ورودی نام
-				msg := fmt.Sprintf("🟢 سیستم امنیتی توسط **%s** **غیرفعال** شد.", source)
-				telegramService.SendMarkdownMessage(msg)
-				// baleService.SendMessage(msg) // اگر ربات بله هم فعال است، این خط را از کامنت در بیاورید
-			}
-
-			return newState
-		},
+	// Web Dashboard Server
+	webServer := web.NewServer(
+		cfg.WebPort,
+		cfg.RecordingPath,
+		systemState,
+		notifyManager,
+		mediaService,
+		presenceService,
+		listener,
 	)
+
 	go webServer.Start()
 	go listener.Start(ctx)
 
+	// Wait for shutdown signal
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	<-sigChan
 
-	log.Println("Shutting down SentryGo gracefully...")
+	log.Println("🛑 Shutting down SentryGo gracefully...")
 	cancel()
-	time.Sleep(1 * time.Second)
+	alarmService.Stop()
+	core.StopContinuousRecording()
+	time.Sleep(500 * time.Millisecond)
+	log.Println("👋 SentryGo stopped cleanly.")
 }
