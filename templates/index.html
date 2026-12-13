@@ -23,12 +23,7 @@
         }
     </script>
     <style>
-        /* Fallback dark styling if local network has no internet for CDN */
-        body {
-            font-family: 'Vazirmatn', Tahoma, sans-serif;
-            background-color: #0f172a;
-            color: #e2e8f0;
-        }
+        body { font-family: 'Vazirmatn', Tahoma, sans-serif; background-color: #0f172a; color: #e2e8f0; }
         ::-webkit-scrollbar { width: 8px; height: 8px; }
         ::-webkit-scrollbar-track { background: #0f172a; }
         ::-webkit-scrollbar-thumb { background: #334155; border-radius: 4px; }
@@ -38,7 +33,6 @@
             to { transform: translateX(0); opacity: 1; }
         }
         .toast-animate { animation: slideIn 0.25s ease-out forwards; }
-        /* RTL-safe pure CSS switch */
         .switch { position: relative; display: inline-block; width: 46px; height: 24px; flex-shrink: 0; }
         .switch input { opacity: 0; width: 0; height: 0; }
         .slider {
@@ -88,7 +82,7 @@
             </button>
         </div>
 
-        <!-- Sidebar System Summary (Desktop) -->
+        <!-- Sidebar System Metrics -->
         <div class="hidden md:block mt-auto p-4 border-t border-dark-border space-y-2.5 text-xs text-slate-400">
             <div class="flex justify-between items-center">
                 <span>فضای دیسک:</span>
@@ -97,9 +91,17 @@
             <div class="w-full bg-dark-bg rounded-full h-1.5 overflow-hidden">
                 <div id="sidebar-disk-bar" class="bg-brand-500 h-1.5 rounded-full transition-all" style="width: 0%"></div>
             </div>
-            <div class="flex justify-between items-center pt-1">
+            <div class="flex justify-between items-center">
+                <span>دما / رم سرور:</span>
+                <span id="sidebar-host-metrics" class="text-slate-200 font-mono" dir="ltr">--</span>
+            </div>
+            <div class="flex justify-between items-center">
+                <span>پایش صدای شب:</span>
+                <span id="sidebar-sound-status" class="text-slate-200" dir="ltr">--</span>
+            </div>
+            <div class="flex justify-between items-center pt-1 border-t border-dark-border/60">
                 <span>آخرین تغییر:</span>
-                <span id="sidebar-actor" class="text-slate-200 truncate max-w-[130px]">--</span>
+                <span id="sidebar-actor" class="text-slate-200 truncate max-w-[125px]">--</span>
             </div>
         </div>
     </nav>
@@ -115,13 +117,11 @@
             </div>
 
             <div class="flex items-center gap-3">
-                <!-- Alarm Quick Stop Badge (shown when alarm is playing) -->
                 <button id="header-alarm-stop" onclick="stopAlarm()" class="hidden items-center gap-1.5 bg-red-600 hover:bg-red-500 text-white px-3 py-1.5 rounded-lg text-xs font-bold animate-bounce shadow-lg shadow-red-600/30">
                     <i class="ph ph-speaker-slash text-base"></i>
                     قطع آژیر!
                 </button>
 
-                <!-- Arm / Disarm Toggle -->
                 <div class="flex items-center gap-2.5 bg-dark-card border border-dark-border px-3 py-2 rounded-xl">
                     <span id="status-label" class="font-bold text-xs md:text-sm text-slate-400">در حال بررسی...</span>
                     <label class="switch" title="فعال/غیرفعال کردن دزدگیر">
@@ -175,8 +175,8 @@
         <div class="p-4 md:p-6 pb-24">
 
             <!-- ================= 1. LIVE VIEW TAB ================= -->
-            <section id="live-view" class="tab-content block space-y-5">
-                <div id="stream-wrapper" class="relative w-full aspect-video bg-black rounded-2xl overflow-hidden border border-dark-border shadow-2xl flex items-center justify-center group">
+            <section id="live-view" class="tab-content block space-y-4">
+                <div id="stream-wrapper" class="relative w-full aspect-video bg-black rounded-2xl overflow-hidden border border-dark-border shadow-2xl flex items-center justify-center">
                     <img id="live-stream-img" src="" alt="پخش زنده دوربین" class="w-full h-full object-contain bg-black" />
 
                     <div id="stream-offline-msg" class="hidden absolute inset-0 flex-col items-center justify-center bg-black/75 text-slate-300 gap-2">
@@ -207,7 +207,7 @@
                     </div>
                 </div>
 
-                <!-- Live Action Buttons -->
+                <!-- Live Action Controls -->
                 <div class="bg-dark-card border border-dark-border p-4 rounded-2xl flex flex-wrap items-center gap-3">
                     <button onclick="takeSnapshot()" class="flex items-center justify-center gap-2 bg-slate-700 hover:bg-slate-600 text-white py-2.5 px-5 rounded-xl font-medium transition">
                         <i class="ph ph-camera text-lg"></i>
@@ -238,6 +238,28 @@
                         </button>
                     </div>
                 </div>
+
+                <!-- Camera Light Control (Hikvision DS-2CD1323G2-LIU) -->
+                <div class="bg-dark-card border border-dark-border p-4 rounded-2xl flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex items-center gap-2 text-sm font-bold text-white">
+                        <i class="ph ph-flashlight text-amber-400 text-xl"></i>
+                        <span>کنترل نور دوربین (Smart Hybrid Light):</span>
+                    </div>
+                    <div class="flex flex-wrap gap-2">
+                        <button onclick="setLightMode('eventIntelligence')" data-light="eventIntelligence" class="light-btn bg-dark-bg border border-dark-border hover:border-brand-500 text-slate-300 px-3.5 py-2 rounded-xl text-xs md:text-sm transition">
+                            🤖 هوشمند (Smart)
+                        </button>
+                        <button onclick="setLightMode('colorVuWhiteLight')" data-light="colorVuWhiteLight" class="light-btn bg-dark-bg border border-dark-border hover:border-amber-400 text-slate-300 px-3.5 py-2 rounded-xl text-xs md:text-sm transition">
+                            💡 نور سفید (رنگی)
+                        </button>
+                        <button onclick="setLightMode('irLight')" data-light="irLight" class="light-btn bg-dark-bg border border-dark-border hover:border-indigo-400 text-slate-300 px-3.5 py-2 rounded-xl text-xs md:text-sm transition">
+                            🌙 فقط مادون قرمز
+                        </button>
+                        <button onclick="setLightMode('close')" data-light="close" class="light-btn bg-dark-bg border border-dark-border hover:border-slate-400 text-slate-300 px-3.5 py-2 rounded-xl text-xs md:text-sm transition">
+                            ⚫ خاموش
+                        </button>
+                    </div>
+                </div>
             </section>
 
             <!-- ================= 2. ARCHIVE TAB ================= -->
@@ -247,12 +269,13 @@
                         <button onclick="setArchiveCategory('all', this)" class="arch-cat-btn bg-brand-600 text-white px-3.5 py-1.5 rounded-lg text-xs md:text-sm font-medium">همه</button>
                         <button onclick="setArchiveCategory('manual', this)" class="arch-cat-btn bg-dark-bg text-slate-300 hover:text-white px-3.5 py-1.5 rounded-lg text-xs md:text-sm">ثبت دستی</button>
                         <button onclick="setArchiveCategory('silent', this)" class="arch-cat-btn bg-dark-bg text-slate-300 hover:text-white px-3.5 py-1.5 rounded-lg text-xs md:text-sm">تشخیص بی‌صدا</button>
+                        <button onclick="setArchiveCategory('sounds', this)" class="arch-cat-btn bg-dark-bg text-slate-300 hover:text-white px-3.5 py-1.5 rounded-lg text-xs md:text-sm">🔊 صداهای شبانه</button>
                         <button onclick="setArchiveCategory('records', this)" class="arch-cat-btn bg-dark-bg text-slate-300 hover:text-white px-3.5 py-1.5 rounded-lg text-xs md:text-sm">ضبط ۲۴ ساعته (MKV)</button>
                     </div>
 
                     <div class="flex items-center gap-2">
                         <input type="date" id="archive-date-filter" onchange="loadArchive()" dir="ltr" class="bg-dark-bg border border-dark-border rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-brand-500">
-                        <button onclick="clearArchiveDate()" class="bg-slate-700 hover:bg-slate-600 text-white px-2.5 py-1.5 rounded-lg text-xs" title="پاک کردن فیلتر تاریخ">همه روزها</button>
+                        <button onclick="clearArchiveDate()" class="bg-slate-700 hover:bg-slate-600 text-white px-2.5 py-1.5 rounded-lg text-xs">همه روزها</button>
                         <button onclick="loadArchive()" class="bg-brand-600 hover:bg-brand-500 text-white p-2 rounded-lg" title="بروزرسانی">
                             <i class="ph ph-arrows-clockwise"></i>
                         </button>
@@ -266,7 +289,7 @@
             <section id="settings" class="tab-content hidden max-w-4xl mx-auto space-y-6">
                 <div class="bg-brand-500/10 border border-brand-500/20 text-brand-400 p-4 rounded-xl flex gap-3 text-xs md:text-sm">
                     <i class="ph ph-info flex-shrink-0 text-xl"></i>
-                    <p>تغییرات مستقیماً در فایل <code>.env</code> ذخیره می‌شوند. تنظیمات حالت شبانه، پیام استارتاپ، تشخیص بی‌صدا و پیامک بلافاصله اعمال می‌شوند؛ برای تغییر IP دوربین یا توکن ربات‌ها پس از ذخیره، دکمه <b>ری‌استارت سیستم</b> را بزنید.</p>
+                    <p>تغییرات مستقیماً در فایل <code>.env</code> ذخیره می‌شوند. تنظیمات نگهبان شبانه، پایش صدا، پیام استارتاپ، تشخیص بی‌صدا و پیامک بلافاصله اعمال می‌شوند؛ برای تغییر IP دوربین یا توکن ربات‌ها پس از ذخیره، دکمه <b>ری‌استارت برنامه</b> را بزنید.</p>
                 </div>
 
                 <form id="settings-form" onsubmit="saveSettings(event)" class="space-y-6">
@@ -295,10 +318,10 @@
                         </div>
                     </div>
 
-                    <!-- Recording & Detection -->
+                    <!-- Recording & Disk Quota -->
                     <div class="bg-dark-card border border-dark-border p-5 rounded-2xl">
                         <h3 class="text-base md:text-lg font-bold text-white mb-4 flex items-center gap-2 border-b border-dark-border pb-2.5">
-                            <i class="ph ph-hard-drives text-brand-500"></i> ضبط ۲۴ ساعته، نگهداری و تشخیص بی‌صدا
+                            <i class="ph ph-hard-drives text-brand-500"></i> ضبط ۲۴ ساعته، محافظت از هارد و تشخیص بی‌صدا
                         </h3>
                         <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
                             <div class="md:col-span-2">
@@ -310,19 +333,61 @@
                                 <input type="number" id="RETENTION_DAYS" dir="ltr" min="0" max="365" placeholder="10" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
                             </div>
                             <div>
+                                <label class="block text-slate-400 text-xs mb-1">حداقل فضای آزاد اضطراری هارد (گیگابایت)</label>
+                                <input type="number" id="MIN_FREE_DISK_GB" dir="ltr" min="1" max="500" placeholder="5" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
+                            </div>
+                            <div>
                                 <label class="block text-slate-400 text-xs mb-1">فاصله بین هشدارها (ثانیه)</label>
                                 <input type="number" id="ALERT_COOLDOWN_SECONDS" dir="ltr" min="15" max="600" placeholder="60" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
                             </div>
-                            <div class="md:col-span-2 flex items-center justify-between bg-dark-bg border border-dark-border rounded-xl px-4 py-2.5">
+                            <div class="flex items-center justify-between bg-dark-bg border border-dark-border rounded-xl px-4 py-2.5">
                                 <div>
-                                    <div class="text-sm font-medium text-white">تشخیص بی‌صدا (Silent Detection)</div>
-                                    <div class="text-xs text-slate-400">در زمان غیرفعال بودن دزدگیر، از افراد عکس‌های مخفیانه ذخیره کند</div>
+                                    <div class="text-xs md:text-sm font-medium text-white">تشخیص بی‌صدا (Silent)</div>
+                                    <div class="text-[11px] text-slate-400">ثبت عکس مخفیانه در حالت خاموش</div>
                                 </div>
                                 <label class="switch">
                                     <input type="checkbox" id="SILENT_DETECTION">
                                     <span class="slider"></span>
                                 </label>
                             </div>
+                        </div>
+                    </div>
+
+                    <!-- Night Loud Sound Monitor -->
+                    <div class="bg-dark-card border border-dark-border p-5 rounded-2xl">
+                        <h3 class="text-base md:text-lg font-bold text-white mb-4 flex items-center gap-2 border-b border-dark-border pb-2.5">
+                            <i class="ph ph-waveform text-brand-500"></i> تشخیص صداهای شدید شبانه (مصرف CPU زیر ۱٪)
+                        </h3>
+                        <div class="space-y-4">
+                            <div class="flex items-center justify-between bg-dark-bg border border-dark-border rounded-xl px-4 py-3">
+                                <div>
+                                    <div class="text-sm font-medium text-white">فعال‌سازی پایش صداهای شدید شبانه</div>
+                                    <div class="text-xs text-slate-400">در بازه مشخص‌شده، صداهای بلند (شکستن شیشه، ضربه، فریاد) را ضبط MP3 کرده و به تلگرام و بله می‌فرستد</div>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="SOUND_DETECT_ENABLED">
+                                    <span class="slider"></span>
+                                </label>
+                            </div>
+                            <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
+                                <div>
+                                    <label class="block text-slate-400 text-xs mb-1">شروع پایش صدا</label>
+                                    <input type="time" id="SOUND_START" dir="ltr" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
+                                </div>
+                                <div>
+                                    <label class="block text-slate-400 text-xs mb-1">پایان پایش صدا</label>
+                                    <input type="time" id="SOUND_END" dir="ltr" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
+                                </div>
+                                <div>
+                                    <label class="block text-slate-400 text-xs mb-1">آستانه حساسیت (dB)</label>
+                                    <input type="number" id="SOUND_THRESHOLD_DB" dir="ltr" min="-45" max="-5" step="1" placeholder="-18" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white font-mono focus:outline-none focus:border-brand-500">
+                                </div>
+                                <div>
+                                    <label class="block text-slate-400 text-xs mb-1">طول کلیپ صوتی (ثانیه)</label>
+                                    <input type="number" id="SOUND_CLIP_SECONDS" dir="ltr" min="5" max="60" placeholder="12" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
+                                </div>
+                            </div>
+                            <p class="text-[11px] text-slate-500">راهنمای آستانه دسی‌بل: عدد <code>-18</code> متعادل است؛ <code>-12</code> فقط صداهای خیلی بلند و <code>-24</code> حساسیت بالاتر.</p>
                         </div>
                     </div>
 
@@ -394,13 +459,12 @@
                             <div>
                                 <label class="block text-slate-400 text-xs mb-1">آی‌پی ثابت گوشی(های) اعضای خانه روی وای‌فای (جدا شده با کاما)</label>
                                 <input type="text" id="HOME_DEVICE_IPS" dir="ltr" placeholder="192.168.1.50, 192.168.1.51" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
-                                <p class="text-[11px] text-slate-500 mt-1">اگر این گوشی‌ها به وای‌فای وصل نباشند، سیستم در شب فوراً هشدار کامل می‌دهد.</p>
                             </div>
 
                             <div class="flex items-center justify-between bg-dark-bg border border-dark-border rounded-xl px-4 py-3">
                                 <div>
                                     <div class="text-sm font-medium text-white">درخواست تایید تعاملی در تلگرام/بله</div>
-                                    <div class="text-xs text-slate-400">اگر گوشی در خانه بود (یا IP وارد نشده بود)، ابتدا با دکمه «آیا خودتان هستید؟» بپرسد و در صورت عدم پاسخ هشدار بدهد</div>
+                                    <div class="text-xs text-slate-400">اگر گوشی در خانه بود (یا IP وارد نشده بود)، ابتدا با دکمه «آیا خودتان هستید؟» بپرسد</div>
                                 </div>
                                 <label class="switch">
                                     <input type="checkbox" id="NIGHT_REQUIRE_CONFIRM">
@@ -417,7 +481,7 @@
                         </h3>
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <div>
-                                <label class="block text-slate-400 text-xs mb-1">مسیر فایل صوتی آژیر (خالی یا نبود فایل = آژیر خودکار FFplay)</label>
+                                <label class="block text-slate-400 text-xs mb-1">مسیر فایل صوتی آژیر (خالی = آژیر خودکار FFplay)</label>
                                 <input type="text" id="ALARM_SOUND_PATH" dir="ltr" placeholder="assets/alarm.mp3" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
                             </div>
                             <div class="flex items-center justify-between bg-dark-bg border border-dark-border rounded-xl px-4 py-2.5">
@@ -445,30 +509,30 @@
                         </div>
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <div>
-                                <label class="block text-slate-400 text-xs mb-1">توکن تلگرام (TELEGRAM_BOT_TOKEN)</label>
+                                <label class="block text-slate-400 text-xs mb-1">توکن تلگرام</label>
                                 <div class="relative">
                                     <input type="password" id="TELEGRAM_BOT_TOKEN" dir="ltr" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 pl-9 text-white focus:outline-none focus:border-brand-500">
                                     <button type="button" onclick="togglePass('TELEGRAM_BOT_TOKEN')" class="absolute left-2.5 top-2.5 text-slate-400 hover:text-white"><i class="ph ph-eye"></i></button>
                                 </div>
                             </div>
                             <div>
-                                <label class="block text-slate-400 text-xs mb-1">چت‌آیدی‌های مجاز تلگرام (با کاما)</label>
-                                <input type="text" id="TELEGRAM_CHAT_ID" dir="ltr" placeholder="111111111, 222222222" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
+                                <label class="block text-slate-400 text-xs mb-1">چت‌آیدی‌های تلگرام (با کاما)</label>
+                                <input type="text" id="TELEGRAM_CHAT_ID" dir="ltr" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
                             </div>
                             <div class="md:col-span-2">
                                 <label class="block text-slate-400 text-xs mb-1">پروکسی تلگرام (TELEGRAM_PROXY)</label>
                                 <input type="text" id="TELEGRAM_PROXY" dir="ltr" placeholder="socks5://127.0.0.1:2080" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
                             </div>
                             <div>
-                                <label class="block text-slate-400 text-xs mb-1">توکن بله (BALE_BOT_TOKEN)</label>
+                                <label class="block text-slate-400 text-xs mb-1">توکن بله</label>
                                 <div class="relative">
                                     <input type="password" id="BALE_BOT_TOKEN" dir="ltr" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 pl-9 text-white focus:outline-none focus:border-brand-500">
                                     <button type="button" onclick="togglePass('BALE_BOT_TOKEN')" class="absolute left-2.5 top-2.5 text-slate-400 hover:text-white"><i class="ph ph-eye"></i></button>
                                 </div>
                             </div>
                             <div>
-                                <label class="block text-slate-400 text-xs mb-1">چت‌آیدی‌های مجاز بله (با کاما)</label>
-                                <input type="text" id="BALE_CHAT_ID" dir="ltr" placeholder="111111111" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
+                                <label class="block text-slate-400 text-xs mb-1">چت‌آیدی‌های بله (با کاما)</label>
+                                <input type="text" id="BALE_CHAT_ID" dir="ltr" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
                             </div>
                         </div>
                     </div>
@@ -492,19 +556,19 @@
                                 </div>
                             </div>
                             <div>
-                                <label class="block text-slate-400 text-xs mb-1">شماره خط فرستنده (Sender Line)</label>
+                                <label class="block text-slate-400 text-xs mb-1">شماره خط فرستنده</label>
                                 <input type="text" id="sms_sender_line" dir="ltr" placeholder="90008361" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
                             </div>
                             <div class="md:col-span-2">
-                                <label class="block text-slate-400 text-xs mb-1">شماره موبایل‌های دریافت هشدار (جدا شده با کاما)</label>
+                                <label class="block text-slate-400 text-xs mb-1">شماره‌های دریافت هشدار (با کاما)</label>
                                 <input type="text" id="sms_phones" dir="ltr" placeholder="09123456789, 09198765432" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
                             </div>
                             <div>
-                                <label class="block text-slate-400 text-xs mb-1">کد پترن هشدار ورود (SMS_PATTERN_CODE)</label>
+                                <label class="block text-slate-400 text-xs mb-1">کد پترن هشدار ورود</label>
                                 <input type="text" id="SMS_PATTERN_CODE" dir="ltr" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white font-mono focus:outline-none focus:border-brand-500">
                             </div>
                             <div>
-                                <label class="block text-slate-400 text-xs mb-1">کد پترن شروع به کار (SMS_STARTUP_PATTERN)</label>
+                                <label class="block text-slate-400 text-xs mb-1">کد پترن شروع به کار</label>
                                 <input type="text" id="SMS_STARTUP_PATTERN" dir="ltr" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white font-mono focus:outline-none focus:border-brand-500">
                             </div>
                         </div>
@@ -517,11 +581,11 @@
                         </h3>
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <div>
-                                <label class="block text-slate-400 text-xs mb-1">نام کاربری داشبورد (DASHBOARD_USER)</label>
+                                <label class="block text-slate-400 text-xs mb-1">نام کاربری داشبورد</label>
                                 <input type="text" id="DASHBOARD_USER" dir="ltr" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 text-white focus:outline-none focus:border-brand-500">
                             </div>
                             <div>
-                                <label class="block text-slate-400 text-xs mb-1">رمز عبور جدید (در صورت عدم تغییر خالی بگذارید)</label>
+                                <label class="block text-slate-400 text-xs mb-1">رمز عبور جدید (خالی = بدون تغییر)</label>
                                 <div class="relative">
                                     <input type="password" id="DASHBOARD_PASS" dir="ltr" placeholder="••••••••" class="w-full bg-dark-bg border border-dark-border rounded-lg px-3 py-2 pl-9 text-white focus:outline-none focus:border-brand-500">
                                     <button type="button" onclick="togglePass('DASHBOARD_PASS')" class="absolute left-2.5 top-2.5 text-slate-400 hover:text-white"><i class="ph ph-eye"></i></button>
@@ -530,11 +594,15 @@
                         </div>
                     </div>
 
-                    <!-- Save & Restart Actions -->
+                    <!-- Save, Restart App & Reboot Manjaro PC -->
                     <div class="flex flex-wrap justify-end gap-3 pt-2">
-                        <button type="button" onclick="confirmRestart()" class="bg-red-600/20 hover:bg-red-600/35 text-red-400 border border-red-500/30 py-3 px-6 rounded-xl font-bold transition flex items-center gap-2">
+                        <button type="button" onclick="confirmReboot()" class="bg-amber-600/20 hover:bg-amber-600/35 text-amber-400 border border-amber-500/30 py-3 px-5 rounded-xl font-bold transition flex items-center gap-2">
+                            <i class="ph ph-desktop text-xl"></i>
+                            ری‌استارت کامپیوتر
+                        </button>
+                        <button type="button" onclick="confirmRestart()" class="bg-red-600/20 hover:bg-red-600/35 text-red-400 border border-red-500/30 py-3 px-5 rounded-xl font-bold transition flex items-center gap-2">
                             <i class="ph ph-arrows-clockwise text-xl"></i>
-                            ری‌استارت سیستم
+                            ری‌استارت برنامه
                         </button>
                         <button type="submit" class="bg-brand-600 hover:bg-brand-500 text-white py-3 px-8 rounded-xl font-bold transition shadow-lg shadow-brand-500/20 flex items-center gap-2">
                             <i class="ph ph-floppy-disk text-xl"></i>
@@ -564,13 +632,13 @@
         </div>
     </main>
 
-    <!-- Lightbox Modal for Images -->
+    <!-- Lightbox Modal -->
     <div id="lightbox-modal" onclick="closeLightbox()" class="hidden fixed inset-0 z-50 bg-black/90 items-center justify-center p-4">
         <button class="absolute top-5 left-5 text-white bg-white/15 hover:bg-white/25 p-2 rounded-full"><i class="ph ph-x text-2xl"></i></button>
         <img id="lightbox-img" src="" class="max-w-full max-h-[90vh] rounded-xl shadow-2xl" onclick="event.stopPropagation()">
     </div>
 
-    <!-- Custom Confirm Modal -->
+    <!-- Confirm Modal -->
     <div id="confirm-modal" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm items-center justify-center p-4">
         <div class="bg-dark-card border border-dark-border rounded-2xl p-6 max-w-md w-full space-y-4 shadow-2xl">
             <h4 id="confirm-title" class="text-lg font-bold text-white">تایید عملیات</h4>
@@ -593,12 +661,12 @@
 
         const tabTitles = {
             'live-view': 'پخش زنده دوربین',
-            'archive': 'آرشیو و ضبط‌های ۲۴ ساعته',
+            'archive': 'آرشیو، صداهای شبانه و ضبط ۲۴ ساعته',
             'settings': 'تنظیمات سیستم',
             'logs': 'لاگ زنده سیستم'
         };
 
-        // ================= NAVIGATION & STREAM LIFECYCLE =================
+        // ================= NAVIGATION & STREAM =================
         function switchTab(tabId, btnEl) {
             currentTab = tabId;
             document.querySelectorAll('.tab-content').forEach(el => el.classList.add('hidden'));
@@ -614,9 +682,9 @@
             }
             document.getElementById('page-title').innerText = tabTitles[tabId] || 'SentryGo';
 
-            // Stop FFmpeg stream immediately when leaving Live View!
             if (tabId === 'live-view') {
                 startStream();
+                loadLightMode();
             } else {
                 stopStream();
             }
@@ -641,8 +709,7 @@
         }
 
         function stopStream() {
-            const img = document.getElementById('live-stream-img');
-            img.src = '';
+            document.getElementById('live-stream-img').src = '';
         }
 
         document.getElementById('live-stream-img').onerror = function() {
@@ -668,14 +735,51 @@
             }
         }
 
-        // Stop stream when browser tab is hidden to save bandwidth & camera RTSP connections
         document.addEventListener('visibilitychange', () => {
             if (currentTab !== 'live-view') return;
             if (document.hidden) stopStream();
             else startStream();
         });
 
-        // ================= HEALTH & STATUS POLLING =================
+        // ================= CAMERA LIGHT CONTROL =================
+        function highlightLightBtn(mode) {
+            document.querySelectorAll('.light-btn').forEach(btn => {
+                if (btn.dataset.light === mode) {
+                    btn.classList.add('bg-brand-600', 'text-white', 'border-brand-500');
+                    btn.classList.remove('bg-dark-bg', 'text-slate-300', 'border-dark-border');
+                } else {
+                    btn.classList.remove('bg-brand-600', 'text-white', 'border-brand-500');
+                    btn.classList.add('bg-dark-bg', 'text-slate-300', 'border-dark-border');
+                }
+            });
+        }
+
+        function loadLightMode() {
+            fetch('/api/light')
+                .then(r => r.json())
+                .then(d => { if (d.mode) highlightLightBtn(d.mode); })
+                .catch(() => {});
+        }
+
+        function setLightMode(mode) {
+            fetch('/api/light', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ mode })
+            })
+                .then(r => r.json())
+                .then(d => {
+                    if (d.status === 'success') {
+                        highlightLightBtn(mode);
+                        showToast(d.message, 'success');
+                    } else {
+                        showToast(d.message || 'خطا در تغییر نور دوربین', 'error');
+                    }
+                })
+                .catch(() => showToast('خطا در ارتباط با دوربین', 'error'));
+        }
+
+        // ================= HEALTH & STATUS =================
         function setStatusDot(dotId, valId, ok, okText, badText) {
             const dot = document.getElementById(dotId);
             const val = document.getElementById(valId);
@@ -685,28 +789,20 @@
         }
 
         function updateHealthUI(d) {
-            // Arm / Disarm
             const toggle = document.getElementById('arm-toggle');
             const label = document.getElementById('status-label');
             toggle.checked = !!d.armed;
-            if (d.armed) {
-                label.innerText = 'مسلح (Armed)';
-                label.className = 'font-bold text-xs md:text-sm text-red-400';
-            } else {
-                label.innerText = 'غیرفعال (Disarmed)';
-                label.className = 'font-bold text-xs md:text-sm text-emerald-400';
-            }
+            label.innerText = d.armed ? 'مسلح (Armed)' : 'غیرفعال (Disarmed)';
+            label.className = `font-bold text-xs md:text-sm ${d.armed ? 'text-red-400' : 'text-emerald-400'}`;
 
             document.getElementById('header-substatus').innerText =
                 `آخرین تغییر: ${d.last_actor || 'نامشخص'} | ${d.updated_at || ''}`;
             document.getElementById('sidebar-actor').innerText = d.last_actor || '--';
 
-            // Service dots
             setStatusDot('dot-camera', 'val-camera', d.camera_connected, 'متصل', 'قطع!');
             setStatusDot('dot-telegram', 'val-telegram', d.telegram_connected, 'متصل', 'آفلاین');
             setStatusDot('dot-bale', 'val-bale', d.bale_connected, 'متصل', 'آفلاین');
 
-            // Home presence / Night guard
             const dotHome = document.getElementById('dot-home');
             const valHome = document.getElementById('val-home');
             if (!d.night_enabled) {
@@ -723,7 +819,6 @@
                 valHome.className = 'text-xs md:text-sm font-bold text-amber-400';
             }
 
-            // Disk
             const pct = parseFloat(d.disk_used_percent || '0');
             document.getElementById('val-disk').innerText = `${d.disk_free_gb} / ${d.disk_total_gb} GB`;
             document.getElementById('sidebar-disk-text').innerText = `${pct}% پر`;
@@ -731,7 +826,15 @@
             bar.style.width = `${Math.min(pct, 100)}%`;
             bar.className = `h-1.5 rounded-full transition-all ${pct > 85 ? 'bg-red-500' : pct > 70 ? 'bg-amber-500' : 'bg-brand-500'}`;
 
-            // Alarm buttons
+            // CPU Temp, RAM & Sound Monitor
+            const temp = parseFloat(d.cpu_temp_c || '0');
+            const ram = parseFloat(d.ram_used_percent || '0');
+            document.getElementById('sidebar-host-metrics').innerText =
+                (temp > 0 || ram > 0) ? `${temp}°C | RAM ${ram}%` : 'N/A';
+
+            document.getElementById('sidebar-sound-status').innerText =
+                d.sound_monitor_active ? `فعال (${d.sound_db} dB)` : 'غیرفعال (روز)';
+
             const headerStop = document.getElementById('header-alarm-stop');
             const btnStart = document.getElementById('btn-alarm-start');
             const btnStop = document.getElementById('btn-alarm-stop');
@@ -747,10 +850,7 @@
         }
 
         function fetchHealth() {
-            fetch('/api/health')
-                .then(r => r.json())
-                .then(updateHealthUI)
-                .catch(() => {});
+            fetch('/api/health').then(r => r.json()).then(updateHealthUI).catch(() => {});
         }
 
         function toggleSystem() {
@@ -831,7 +931,7 @@
                         return;
                     }
 
-                    const catLabels = { manual: 'دستی', silent: 'بی‌صدا', records: 'ضبط ۲۴ ساعته' };
+                    const catLabels = { manual: 'دستی', silent: 'بی‌صدا', sounds: 'صدای شبانه', records: 'ضبط ۲۴ ساعته' };
 
                     files.forEach(file => {
                         let mediaHTML = '';
@@ -839,8 +939,13 @@
                             mediaHTML = `<img src="${file.url}" loading="lazy" onclick="openLightbox('${file.url}')" class="w-full aspect-video object-cover rounded-lg cursor-pointer hover:opacity-85 transition bg-black" />`;
                         } else if (file.type === 'video') {
                             mediaHTML = `<video src="${file.url}" controls preload="metadata" class="w-full aspect-video object-cover rounded-lg bg-black"></video>`;
+                        } else if (file.type === 'audio') {
+                            mediaHTML = `
+                                <div class="w-full aspect-video rounded-lg bg-slate-900 border border-dark-border flex flex-col items-center justify-center gap-3 p-3">
+                                    <i class="ph ph-waveform text-4xl text-amber-400"></i>
+                                    <audio src="${file.url}" controls preload="metadata" class="w-full h-9"></audio>
+                                </div>`;
                         } else {
-                            // MKV continuous recording
                             mediaHTML = `
                                 <a href="${file.url}" download class="w-full aspect-video rounded-lg bg-slate-900 border border-dark-border flex flex-col items-center justify-center gap-2 hover:border-brand-500 transition text-slate-300">
                                     <i class="ph ph-film-strip text-4xl text-brand-500"></i>
@@ -889,24 +994,23 @@
         function openLightbox(url) {
             const modal = document.getElementById('lightbox-modal');
             document.getElementById('lightbox-img').src = url;
-            modal.classList.remove('hidden');
-            modal.classList.add('flex');
+            modal.classList.remove('hidden'); modal.classList.add('flex');
         }
         function closeLightbox() {
             const modal = document.getElementById('lightbox-modal');
-            modal.classList.add('hidden');
-            modal.classList.remove('flex');
+            modal.classList.add('hidden'); modal.classList.remove('flex');
         }
 
         // ================= SETTINGS =================
         const textSettingKeys = [
             'CAMERA_IP', 'CAMERA_USER', 'CAMERA_PASS',
-            'RECORDING_PATH', 'RETENTION_DAYS', 'ALERT_COOLDOWN_SECONDS',
+            'RECORDING_PATH', 'RETENTION_DAYS', 'MIN_FREE_DISK_GB', 'ALERT_COOLDOWN_SECONDS',
             'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'TELEGRAM_PROXY',
             'BALE_BOT_TOKEN', 'BALE_CHAT_ID',
             'SMS_PATTERN_CODE', 'SMS_STARTUP_PATTERN',
             'STARTUP_MESSAGE',
             'NIGHT_START', 'NIGHT_END', 'HOME_DEVICE_IPS', 'NIGHT_CONFIRM_SECONDS',
+            'SOUND_START', 'SOUND_END', 'SOUND_THRESHOLD_DB', 'SOUND_CLIP_SECONDS',
             'ALARM_SOUND_PATH', 'DASHBOARD_USER'
         ];
 
@@ -914,6 +1018,7 @@
             'SILENT_DETECTION',
             'STARTUP_SMS_ENABLED', 'STARTUP_BOT_NOTIFY',
             'NIGHT_GUARD_ENABLED', 'NIGHT_REQUIRE_CONFIRM',
+            'SOUND_DETECT_ENABLED',
             'AUTO_ALARM_ON_INTRUSION'
         ];
 
@@ -927,6 +1032,11 @@
                     });
                     if (!document.getElementById('NIGHT_START').value) document.getElementById('NIGHT_START').value = '00:00';
                     if (!document.getElementById('NIGHT_END').value) document.getElementById('NIGHT_END').value = '06:00';
+                    if (!document.getElementById('SOUND_START').value) document.getElementById('SOUND_START').value = '01:00';
+                    if (!document.getElementById('SOUND_END').value) document.getElementById('SOUND_END').value = '06:00';
+                    if (!document.getElementById('SOUND_THRESHOLD_DB').value) document.getElementById('SOUND_THRESHOLD_DB').value = '-18';
+                    if (!document.getElementById('SOUND_CLIP_SECONDS').value) document.getElementById('SOUND_CLIP_SECONDS').value = '12';
+                    if (!document.getElementById('MIN_FREE_DISK_GB').value) document.getElementById('MIN_FREE_DISK_GB').value = '5';
 
                     boolSettingKeys.forEach(k => {
                         const el = document.getElementById(k);
@@ -939,7 +1049,6 @@
                         }
                     });
 
-                    // Parse SMS_ACCOUNTS (apiKey:phone:sender,...)
                     const rawSms = data['SMS_ACCOUNTS'] || '';
                     let apiKey = '', senderLine = '', phones = [];
                     rawSms.split(',').forEach(acc => {
@@ -974,19 +1083,14 @@
             const newPass = document.getElementById('DASHBOARD_PASS').value.trim();
             if (newPass) payload['DASHBOARD_PASS'] = newPass;
 
-            // Rebuild SMS_ACCOUNTS cleanly
             const apiKey = document.getElementById('sms_api_key').value.trim();
             const sender = document.getElementById('sms_sender_line').value.trim();
             const phones = document.getElementById('sms_phones').value
-                .split(',')
-                .map(p => p.trim())
-                .filter(p => p !== '');
+                .split(',').map(p => p.trim()).filter(p => p !== '');
 
-            if (apiKey && phones.length > 0) {
-                payload['SMS_ACCOUNTS'] = phones.map(p => `${apiKey}:${p}:${sender}`).join(',');
-            } else {
-                payload['SMS_ACCOUNTS'] = '';
-            }
+            payload['SMS_ACCOUNTS'] = (apiKey && phones.length > 0)
+                ? phones.map(p => `${apiKey}:${p}:${sender}`).join(',')
+                : '';
 
             fetch('/api/settings', {
                 method: 'POST',
@@ -1021,7 +1125,7 @@
         }
 
         function confirmRestart() {
-            openConfirm('ری‌استارت هسته سیستم', 'فایل ضبط فعلی با ایمنی بسته می‌شود و سرویس مجدداً اجرا خواهد شد. ادامه می‌دهید؟', () => {
+            openConfirm('ری‌استارت برنامه SentryGo', 'فایل ضبط فعلی با ایمنی بسته می‌شود و برنامه مجدداً اجرا خواهد شد. ادامه می‌دهید؟', () => {
                 fetch('/api/restart', { method: 'POST' })
                     .then(r => r.json())
                     .then(d => {
@@ -1029,6 +1133,15 @@
                         setTimeout(() => window.location.reload(), 4000);
                     })
                     .catch(() => showToast('خطا در ارسال فرمان ری‌استارت', 'error'));
+            });
+        }
+
+        function confirmReboot() {
+            openConfirm('ری‌استارت کامل کامپیوتر مانجارو', 'هشدار: کل کامپیوتر میزبان ری‌استارت خواهد شد و حدود ۱ دقیقه سیستم در دسترس نیست. مطمئن هستید؟', () => {
+                fetch('/api/reboot', { method: 'POST' })
+                    .then(r => r.json())
+                    .then(d => showToast(d.message, 'info'))
+                    .catch(() => showToast('خطا در ارسال فرمان ری‌استارت کامپیوتر', 'error'));
             });
         }
 
@@ -1048,9 +1161,7 @@
         function startLogsAutoRefresh() {
             stopLogsAutoRefresh();
             logsTimer = setInterval(() => {
-                if (currentTab === 'logs' && document.getElementById('logs-auto-refresh').checked) {
-                    loadLogs();
-                }
+                if (currentTab === 'logs' && document.getElementById('logs-auto-refresh').checked) loadLogs();
             }, 3000);
         }
 
@@ -1098,6 +1209,7 @@
 
         // ================= INIT =================
         startStream();
+        loadLightMode();
         fetchHealth();
         setInterval(fetchHealth, 5000);
     </script>
