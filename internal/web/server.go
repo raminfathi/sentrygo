@@ -281,7 +281,6 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		"-hide_banner",
 		"-loglevel", "error",
 		"-rtsp_transport", "tcp",
-		"-rw_timeout", "15000000",
 		"-fflags", "nobuffer",
 		"-flags", "low_delay",
 		"-i", streamURL,

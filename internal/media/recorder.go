@@ -51,7 +51,6 @@ func RecordVideoToPath(parentCtx context.Context, cameraIP, username, password s
 		"-hide_banner",
 		"-loglevel", "error",
 		"-rtsp_transport", "tcp",
-		"-rw_timeout", "15000000",
 		"-i", rtspURL,
 		"-t", durationArg,
 		"-c:v", "copy",

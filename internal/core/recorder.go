@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -53,9 +54,8 @@ func StartContinuousRecording(rtspURL, saveDir string) {
 
 				cmd := exec.Command("ffmpeg",
 					"-hide_banner",
-					"-loglevel", "warning",
+					"-loglevel", "error",
 					"-rtsp_transport", "tcp",
-					"-rw_timeout", "15000000",
 					"-i", rtspURL,
 					"-c:v", "copy",
 					"-c:a", "aac",
@@ -66,6 +66,9 @@ func StartContinuousRecording(rtspURL, saveDir string) {
 					"-strftime", "1",
 					outputPattern,
 				)
+
+				var stderr bytes.Buffer
+				cmd.Stderr = &stderr
 
 				stdin, err := cmd.StdinPipe()
 				if err != nil {
@@ -103,7 +106,8 @@ func StartContinuousRecording(rtspURL, saveDir string) {
 					if ctx.Err() != nil {
 						return
 					}
-					log.Printf("⚠️ قطعی در ضبط ۲۴ ساعته: %v. تلاش مجدد تا ۵ ثانیه دیگر...", err)
+					errDetail := strings.TrimSpace(stderr.String())
+					log.Printf("⚠️ قطعی در ضبط ۲۴ ساعته: %v | جزئیات: %s | تلاش مجدد تا ۵ ثانیه دیگر...", err, errDetail)
 					select {
 					case <-ctx.Done():
 						return
@@ -114,7 +118,6 @@ func StartContinuousRecording(rtspURL, saveDir string) {
 		}
 	}()
 }
-
 func StopContinuousRecording() {
 	recMu.Lock()
 	cancel := cancelRecording
