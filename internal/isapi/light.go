@@ -45,7 +45,7 @@ func LightModeLabel(mode string) string {
 	case "eventIntelligence":
 		return "🤖 هوشمند (Smart Hybrid)"
 	case "colorVuWhiteLight":
-		return "💡 نور سفید (دید رنگی)"
+		return "💡 نور سفید (روشن اجباری)"
 	case "irLight":
 		return "🌙 فقط مادون قرمز (مخفی)"
 	case "close":
@@ -81,7 +81,24 @@ func (lc *LightController) GetMode(ctx context.Context) (string, error) {
 	return strings.TrimSpace(parsed.Mode), nil
 }
 
-// SetMode changes the Hikvision DS-2CD1323G2-LIU supplement light mode.
+// setIrcutFilter switches Day/Night sensor between "auto" and "night" so white light can be forced ON even in lit areas.
+func (lc *LightController) setIrcutFilter(ctx context.Context, filterType string) {
+	payload := fmt.Sprintf(
+		`<?xml version="1.0" encoding="UTF-8"?><IrcutFilter version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema"><IrcutFilterType>%s</IrcutFilterType></IrcutFilter>`,
+		filterType,
+	)
+	url := fmt.Sprintf("http://%s/ISAPI/Image/channels/1/ircutFilter", lc.ip)
+	req, err := http.NewRequestWithContext(ctx, "PUT", url, bytes.NewBufferString(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/xml")
+	if resp, err := lc.client.Do(req); err == nil {
+		_ = resp.Body.Close()
+	}
+}
+
+// SetMode changes Hikvision DS-2CD1323G2-LIU supplement light mode.
 // Valid modes: eventIntelligence, colorVuWhiteLight, irLight, close
 func (lc *LightController) SetMode(ctx context.Context, mode string) error {
 	switch mode {
@@ -90,10 +107,19 @@ func (lc *LightController) SetMode(ctx context.Context, mode string) error {
 		return fmt.Errorf("حالت نور نامعتبر است: %s", mode)
 	}
 
-	payload := fmt.Sprintf(
-		`<?xml version="1.0" encoding="UTF-8"?><SupplementLight version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema"><supplementLightMode>%s</supplementLightMode></SupplementLight>`,
-		mode,
-	)
+	var payload string
+	if mode == "colorVuWhiteLight" {
+		// Force Night mode + Manual 100% white LED so the floodlight turns ON immediately even if surroundings are lit
+		lc.setIrcutFilter(ctx, "night")
+		payload = `<?xml version="1.0" encoding="UTF-8"?><SupplementLight version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema"><supplementLightMode>colorVuWhiteLight</supplementLightMode><mixedLightBrightnessRegulatMode>manual</mixedLightBrightnessRegulatMode><whiteLightBrightness>100</whiteLightBrightness><irLightBrightness>100</irLightBrightness></SupplementLight>`
+	} else {
+		// Return Day/Night sensor and brightness control back to automatic
+		lc.setIrcutFilter(ctx, "auto")
+		payload = fmt.Sprintf(
+			`<?xml version="1.0" encoding="UTF-8"?><SupplementLight version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema"><supplementLightMode>%s</supplementLightMode><mixedLightBrightnessRegulatMode>auto</mixedLightBrightnessRegulatMode><whiteLightBrightness>100</whiteLightBrightness><irLightBrightness>100</irLightBrightness></SupplementLight>`,
+			mode,
+		)
+	}
 
 	url := fmt.Sprintf("http://%s/ISAPI/Image/channels/1/supplementLight", lc.ip)
 	req, err := http.NewRequestWithContext(ctx, "PUT", url, bytes.NewBufferString(payload))

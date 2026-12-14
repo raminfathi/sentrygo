@@ -146,7 +146,7 @@ func (t *TelegramService) deliverJobPerChat(job photoJob) {
 			if err == nil {
 				break
 			}
-			if strings.Contains(err.Error(), "no such file") {
+			if strings.Contains(err.Error(), "no such file") || strings.Contains(err.Error(), "Forbidden") {
 				break
 			}
 			log.Printf("Telegram send attempt %d/3 failed for chat %d: %v", attempt, chatID, err)
