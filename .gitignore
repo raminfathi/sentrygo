@@ -1,15 +1,9 @@
-# Security
 .env
-
-# Media temporary files
-/snapshots/
+bin/
 archive/
-*.mp4
-*.jpg
-
-# AI Models
-/cascade/facefinder
-
-# Build outputs
+snapshots/
+data/
+assets/*.mp3
 *.exe
-/bin/
+sentrygo_linux
+cascade/
