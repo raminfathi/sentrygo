@@ -13,13 +13,13 @@ import (
 	"github.com/icholy/digest"
 )
 
-// CaptureSilentBurst captures 3 fast JPEGs directly from Hikvision ISAPI snapshot endpoint into archive/YYYY-MM-DD/.
+// CaptureSilentBurst captures 3 fast JPEGs directly from Hikvision ISAPI snapshot endpoint into <root>/silent/YYYY-MM-DD/.
 func CaptureSilentBurst(cameraIP, username, password string) {
 	today := time.Now().Format("2006-01-02")
-	saveDir := filepath.Join("archive", today)
+	saveDir := filepath.Join(GetSilentDir(), today)
 
 	if err := os.MkdirAll(saveDir, 0755); err != nil {
-		log.Printf("❌ خطا در ساخت پوشه روزانه: %v", err)
+		log.Printf("❌ خطا در ساخت پوشه روزانه Silent: %v", err)
 		return
 	}
 
@@ -67,7 +67,7 @@ func CaptureSilentBurst(cameraIP, username, password string) {
 		}
 
 		if saved > 0 {
-			log.Printf("📸 %d عکس Silent Detection در پوشه %s ذخیره شد.", saved, today)
+			log.Printf("📸 %d عکس Silent Detection در %s ذخیره شد.", saved, saveDir)
 		}
 	}()
 }

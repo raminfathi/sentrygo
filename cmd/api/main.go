@@ -32,13 +32,18 @@ func main() {
 	}
 
 	cfg := config.Load()
-
+	if err := core.EnsureStorageDirs(); err != nil {
+		log.Printf("⚠️ خطا در ساخت پوشه‌های ذخیره‌سازی: %v", err)
+	}
+	storageRoot := core.GetStorageRoot()
+	recordsDir := core.GetRecordsDir()
+	log.Printf("📁 مسیر یکپارچه ذخیره‌سازی کل آرشیو: %s", storageRoot)
 	encodedPass := url.QueryEscape(cfg.CameraPass)
 	rtspMainURL := fmt.Sprintf("rtsp://%s:%s@%s:554/Streaming/Channels/101", cfg.CameraUser, encodedPass, cfg.CameraIP)
 	rtspSubURL := fmt.Sprintf("rtsp://%s:%s@%s:554/Streaming/Channels/102", cfg.CameraUser, encodedPass, cfg.CameraIP)
 
 	// Start 24/7 continuous recording (with AAC audio)
-	core.StartContinuousRecording(rtspMainURL, cfg.RecordingPath)
+	core.StartContinuousRecording(rtspMainURL, recordsDir)
 
 	// Persistent system state & host services
 	systemState := core.NewSystemState()
@@ -78,7 +83,7 @@ func main() {
 	)
 
 	// Start auto-cleanup + emergency disk quota protection (notifies Telegram/Bale if disk gets low)
-	core.StartAutoCleanup(cfg.RecordingPath, "archive", cfg.RetentionDays, func(msg string) {
+	core.StartAutoCleanup(storageRoot, cfg.RetentionDays, func(msg string) {
 		notifyManager.BroadcastText(msg)
 	})
 

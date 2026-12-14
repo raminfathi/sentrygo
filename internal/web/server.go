@@ -24,21 +24,21 @@ import (
 )
 
 type Server struct {
-	port      string
-	recPath   string
-	state     *core.SystemState
-	manager   *notify.Manager
-	mediaSvc  *media.Service
-	presence  *core.PresenceService
-	listener  *isapi.Listener
-	lightCtrl *isapi.LightController
-	soundMon  *core.SoundMonitor
-	startTime time.Time
+	port        string
+	storageRoot string
+	state       *core.SystemState
+	manager     *notify.Manager
+	mediaSvc    *media.Service
+	presence    *core.PresenceService
+	listener    *isapi.Listener
+	lightCtrl   *isapi.LightController
+	soundMon    *core.SoundMonitor
+	startTime   time.Time
 }
 
 func NewServer(
 	port string,
-	recPath string,
+	storageRoot string,
 	state *core.SystemState,
 	manager *notify.Manager,
 	mediaSvc *media.Service,
@@ -50,20 +50,20 @@ func NewServer(
 	if port == "" {
 		port = ":8080"
 	}
-	if recPath == "" {
-		recPath = "./archive/records"
+	if storageRoot == "" {
+		storageRoot = core.GetStorageRoot()
 	}
 	return &Server{
-		port:      port,
-		recPath:   recPath,
-		state:     state,
-		manager:   manager,
-		mediaSvc:  mediaSvc,
-		presence:  presence,
-		listener:  listener,
-		lightCtrl: lightCtrl,
-		soundMon:  soundMon,
-		startTime: time.Now(),
+		port:        port,
+		storageRoot: storageRoot,
+		state:       state,
+		manager:     manager,
+		mediaSvc:    mediaSvc,
+		presence:    presence,
+		listener:    listener,
+		lightCtrl:   lightCtrl,
+		soundMon:    soundMon,
+		startTime:   time.Now(),
 	}
 }
 
@@ -87,17 +87,13 @@ func (s *Server) Start() {
 	mux.HandleFunc("/api/restart", s.basicAuth(s.handleRestart))
 	mux.HandleFunc("/api/reboot", s.basicAuth(s.handleReboot))
 
-	archiveHandler := http.StripPrefix("/archive/", http.FileServer(http.Dir("archive")))
-	mux.HandleFunc("/archive/", s.basicAuth(func(w http.ResponseWriter, r *http.Request) {
-		archiveHandler.ServeHTTP(w, r)
+	// Unified media static server for records/, manual/, silent/, sounds/
+	mediaHandler := http.StripPrefix("/media/", http.FileServer(http.Dir(s.storageRoot)))
+	mux.HandleFunc("/media/", s.basicAuth(func(w http.ResponseWriter, r *http.Request) {
+		mediaHandler.ServeHTTP(w, r)
 	}))
 
-	recordsHandler := http.StripPrefix("/records/", http.FileServer(http.Dir(s.recPath)))
-	mux.HandleFunc("/records/", s.basicAuth(func(w http.ResponseWriter, r *http.Request) {
-		recordsHandler.ServeHTTP(w, r)
-	}))
-
-	log.Printf("🌐 Web Dashboard running at http://localhost%s", s.port)
+	log.Printf("🌐 Web Dashboard running at http://localhost%s (Storage: %s)", s.port, s.storageRoot)
 	if err := http.ListenAndServe(s.port, mux); err != nil {
 		log.Fatalf("Web server failed: %v", err)
 	}
@@ -141,7 +137,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		soundDB = s.soundMon.GetCurrentDB()
 	}
 
-	diskPath := s.recPath
+	diskPath := s.storageRoot
 	if _, err := os.Stat(diskPath); err != nil {
 		diskPath = "."
 	}
@@ -308,11 +304,13 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 
-	fileName := fmt.Sprintf("archive/snap_%s.jpg", time.Now().Format("2006-01-02_15-04-05"))
+	baseName := fmt.Sprintf("snap_%s.jpg", time.Now().Format("2006-01-02_15-04-05"))
+	fullPath := filepath.Join(s.storageRoot, "manual", baseName)
+
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	if err := s.mediaSvc.CaptureSingleToPath(ctx, fileName); err != nil {
+	if err := s.mediaSvc.CaptureSingleToPath(ctx, fullPath); err != nil {
 		log.Printf("Manual snapshot error: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": "خطا در ثبت عکس از دوربین"})
@@ -322,7 +320,7 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"status":  "success",
 		"message": "عکس لحظه‌ای با موفقیت در آرشیو ذخیره شد",
-		"url":     "/" + fileName,
+		"url":     "/media/manual/" + baseName,
 	})
 }
 
@@ -343,10 +341,12 @@ func (s *Server) handleRecord(w http.ResponseWriter, r *http.Request) {
 	cameraIP := os.Getenv("CAMERA_IP")
 	cameraUser := os.Getenv("CAMERA_USER")
 	cameraPass := os.Getenv("CAMERA_PASS")
-	fileName := fmt.Sprintf("archive/vid_%s.mp4", time.Now().Format("2006-01-02_15-04-05"))
+
+	baseName := fmt.Sprintf("vid_%s.mp4", time.Now().Format("2006-01-02_15-04-05"))
+	fullPath := filepath.Join(s.storageRoot, "manual", baseName)
 
 	go func() {
-		if _, err := media.RecordVideoToPath(context.Background(), cameraIP, cameraUser, cameraPass, dur, fileName); err != nil {
+		if _, err := media.RecordVideoToPath(context.Background(), cameraIP, cameraUser, cameraPass, dur, fullPath); err != nil {
 			log.Printf("Manual web record failed: %v", err)
 		}
 	}()
@@ -400,90 +400,66 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 	dateFilter := strings.TrimSpace(r.URL.Query().Get("date"))
 
 	var items []archiveItem
-	cleanRecPath := filepath.Clean(s.recPath)
 
-	if entries, err := os.ReadDir("archive"); err == nil {
+	scanFlatDir := func(subDir, category string) {
+		if categoryFilter != "" && categoryFilter != "all" && categoryFilter != category {
+			return
+		}
+		dirPath := filepath.Join(s.storageRoot, subDir)
+		entries, err := os.ReadDir(dirPath)
+		if err != nil {
+			return
+		}
 		for _, e := range entries {
-			if !e.IsDir() {
-				if categoryFilter != "" && categoryFilter != "all" && categoryFilter != "manual" {
+			if e.IsDir() {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			ftype := detectMediaType(e.Name())
+			if ftype == "" {
+				continue
+			}
+			d := info.ModTime().Format("2006-01-02")
+			if dateFilter != "" && d != dateFilter {
+				continue
+			}
+			rel := subDir + "/" + e.Name()
+			items = append(items, archiveItem{
+				Name:     e.Name(),
+				URL:      "/media/" + rel,
+				RelPath:  rel,
+				Type:     ftype,
+				Category: category,
+				Date:     d,
+				SizeKB:   info.Size() / 1024,
+				ModTime:  info.ModTime().Unix(),
+			})
+		}
+	}
+
+	// 1. manual/, sounds/, records/
+	scanFlatDir("manual", "manual")
+	scanFlatDir("sounds", "sounds")
+	scanFlatDir("records", "records")
+
+	// 2. silent/YYYY-MM-DD/
+	if categoryFilter == "" || categoryFilter == "all" || categoryFilter == "silent" {
+		silentBase := filepath.Join(s.storageRoot, "silent")
+		if dateDirs, err := os.ReadDir(silentBase); err == nil {
+			for _, dd := range dateDirs {
+				if !dd.IsDir() {
 					continue
 				}
-				info, err := e.Info()
+				if dateFilter != "" && dd.Name() != dateFilter {
+					continue
+				}
+				subFiles, err := os.ReadDir(filepath.Join(silentBase, dd.Name()))
 				if err != nil {
 					continue
 				}
-				ftype := detectMediaType(e.Name())
-				if ftype == "" {
-					continue
-				}
-				d := info.ModTime().Format("2006-01-02")
-				if dateFilter != "" && d != dateFilter {
-					continue
-				}
-				items = append(items, archiveItem{
-					Name:     e.Name(),
-					URL:      "/archive/" + e.Name(),
-					RelPath:  "archive/" + e.Name(),
-					Type:     ftype,
-					Category: "manual",
-					Date:     d,
-					SizeKB:   info.Size() / 1024,
-					ModTime:  info.ModTime().Unix(),
-				})
-				continue
-			}
-
-			subFull := filepath.Clean(filepath.Join("archive", e.Name()))
-			if subFull == cleanRecPath || e.Name() == "records" {
-				continue
-			}
-
-			// Night loud sounds directory
-			if e.Name() == "sounds" {
-				if categoryFilter != "" && categoryFilter != "all" && categoryFilter != "sounds" {
-					continue
-				}
-				if subFiles, err := os.ReadDir(subFull); err == nil {
-					for _, sf := range subFiles {
-						if sf.IsDir() {
-							continue
-						}
-						info, err := sf.Info()
-						if err != nil {
-							continue
-						}
-						ftype := detectMediaType(sf.Name())
-						if ftype == "" {
-							continue
-						}
-						d := info.ModTime().Format("2006-01-02")
-						if dateFilter != "" && d != dateFilter {
-							continue
-						}
-						items = append(items, archiveItem{
-							Name:     sf.Name(),
-							URL:      "/archive/sounds/" + sf.Name(),
-							RelPath:  "archive/sounds/" + sf.Name(),
-							Type:     ftype,
-							Category: "sounds",
-							Date:     d,
-							SizeKB:   info.Size() / 1024,
-							ModTime:  info.ModTime().Unix(),
-						})
-					}
-				}
-				continue
-			}
-
-			// Daily Silent Detection folders (YYYY-MM-DD)
-			if categoryFilter != "" && categoryFilter != "all" && categoryFilter != "silent" {
-				continue
-			}
-			if dateFilter != "" && e.Name() != dateFilter {
-				continue
-			}
-
-			if subFiles, err := os.ReadDir(subFull); err == nil {
 				for _, sf := range subFiles {
 					if sf.IsDir() {
 						continue
@@ -496,13 +472,14 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 					if ftype == "" {
 						continue
 					}
+					rel := "silent/" + dd.Name() + "/" + sf.Name()
 					items = append(items, archiveItem{
 						Name:     sf.Name(),
-						URL:      "/archive/" + e.Name() + "/" + sf.Name(),
-						RelPath:  "archive/" + e.Name() + "/" + sf.Name(),
+						URL:      "/media/" + rel,
+						RelPath:  rel,
 						Type:     ftype,
 						Category: "silent",
-						Date:     e.Name(),
+						Date:     dd.Name(),
 						SizeKB:   info.Size() / 1024,
 						ModTime:  info.ModTime().Unix(),
 					})
@@ -511,45 +488,12 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 24/7 continuous recordings folder
-	if categoryFilter == "" || categoryFilter == "all" || categoryFilter == "records" {
-		if recFiles, err := os.ReadDir(s.recPath); err == nil {
-			for _, rf := range recFiles {
-				if rf.IsDir() {
-					continue
-				}
-				info, err := rf.Info()
-				if err != nil {
-					continue
-				}
-				ftype := detectMediaType(rf.Name())
-				if ftype == "" {
-					continue
-				}
-				d := info.ModTime().Format("2006-01-02")
-				if dateFilter != "" && d != dateFilter {
-					continue
-				}
-				items = append(items, archiveItem{
-					Name:     rf.Name(),
-					URL:      "/records/" + rf.Name(),
-					RelPath:  "records/" + rf.Name(),
-					Type:     ftype,
-					Category: "records",
-					Date:     d,
-					SizeKB:   info.Size() / 1024,
-					ModTime:  info.ModTime().Unix(),
-				})
-			}
-		}
-	}
-
 	sort.Slice(items, func(i, j int) bool {
 		return items[i].ModTime > items[j].ModTime
 	})
 
-	if len(items) > 120 {
-		items = items[:120]
+	if len(items) > 150 {
+		items = items[:150]
 	}
 	if items == nil {
 		items = []archiveItem{}
@@ -565,22 +509,23 @@ func (s *Server) handleArchiveDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var fullPath string
-	if strings.HasPrefix(relPath, "archive/") {
-		fullPath = filepath.Clean(relPath)
-	} else if strings.HasPrefix(relPath, "records/") {
-		baseName := strings.TrimPrefix(relPath, "records/")
-		if strings.Contains(baseName, "/") || strings.Contains(baseName, "\\") {
-			http.Error(w, `{"status":"error","message":"مسیر نامعتبر"}`, http.StatusBadRequest)
-			return
-		}
-		fullPath = filepath.Join(s.recPath, baseName)
-	} else {
+	allowedPrefix := strings.HasPrefix(relPath, "manual/") ||
+		strings.HasPrefix(relPath, "silent/") ||
+		strings.HasPrefix(relPath, "sounds/") ||
+		strings.HasPrefix(relPath, "records/")
+	if !allowedPrefix {
 		http.Error(w, `{"status":"error","message":"دسترسی غیرمجاز"}`, http.StatusForbidden)
 		return
 	}
 
-	if err := os.Remove(fullPath); err != nil {
+	absRoot, err1 := filepath.Abs(s.storageRoot)
+	absTarget, err2 := filepath.Abs(filepath.Join(s.storageRoot, filepath.FromSlash(relPath)))
+	if err1 != nil || err2 != nil || !strings.HasPrefix(absTarget, absRoot+string(filepath.Separator)) {
+		http.Error(w, `{"status":"error","message":"مسیر نامعتبر"}`, http.StatusForbidden)
+		return
+	}
+
+	if err := os.Remove(absTarget); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "error", "message": "خطا در حذف فایل"})
 		return
@@ -627,6 +572,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		for _, k := range keys {
 			settings[k] = os.Getenv(k)
 		}
+		if settings["RECORDING_PATH"] == "" {
+			settings["RECORDING_PATH"] = s.storageRoot
+		}
 		_ = json.NewEncoder(w).Encode(settings)
 		return
 	}
@@ -668,7 +616,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		log.Printf("⚙️ تنظیمات سیستم از داشبورد وب بروزرسانی شد (%d کلید).", len(cleanUpdates))
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"status":  "success",
-			"message": "تنظیمات با موفقیت در .env ذخیره شد.",
+			"message": "تنظیمات با موفقیت در .env ذخیره شد. اگر مسیر ذخیره‌سازی تغییر کرده، دکمه ری‌استارت برنامه را بزنید.",
 		})
 		return
 	}

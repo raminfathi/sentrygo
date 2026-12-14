@@ -45,7 +45,7 @@ func StartContinuousRecording(rtspURL, saveDir string) {
 				log.Println("🛑 فرآیند ضبط ۲۴ ساعته متوقف شد.")
 				return
 			default:
-				log.Println("🎥 شروع ضبط ۲۴ ساعته دوربین (با صدا)...")
+				log.Printf("🎥 شروع ضبط ۲۴ ساعته دوربین (با صدا) در: %s", saveDir)
 
 				cleanSaveDir := strings.ReplaceAll(saveDir, "\\", "/")
 				cleanSaveDir = strings.TrimSuffix(cleanSaveDir, "/")
@@ -134,27 +134,19 @@ func StopContinuousRecording() {
 	}
 }
 
-// StartAutoCleanup cleans old recordings/images/sounds AND enforces emergency MIN_FREE_DISK_GB disk quota.
-func StartAutoCleanup(saveDir, archiveRoot string, retentionDays int, onQuotaAlert func(msg string)) {
+// StartAutoCleanup cleans all old media under the unified storageRoot AND enforces MIN_FREE_DISK_GB disk quota.
+func StartAutoCleanup(storageRoot string, retentionDays int, onQuotaAlert func(msg string)) {
 	go func() {
 		lastQuotaAlert := time.Time{}
 
 		for {
-			// 1. Retention-based cleanup
+			// 1. Retention-based cleanup across records/, manual/, silent/, sounds/
 			if retentionDays > 0 {
 				cutoffTime := time.Now().AddDate(0, 0, -retentionDays)
 				deletedCount := 0
 
-				dirsToClean := []string{saveDir}
-				if archiveRoot != "" && filepath.Clean(archiveRoot) != filepath.Clean(saveDir) {
-					dirsToClean = append(dirsToClean, archiveRoot)
-				}
-
-				for _, dir := range dirsToClean {
-					if _, err := os.Stat(dir); err != nil {
-						continue
-					}
-					_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+				if _, err := os.Stat(storageRoot); err == nil {
+					_ = filepath.Walk(storageRoot, func(path string, info os.FileInfo, err error) error {
 						if err != nil || info.IsDir() {
 							return nil
 						}
@@ -169,9 +161,10 @@ func StartAutoCleanup(saveDir, archiveRoot string, retentionDays int, onQuotaAle
 						}
 						return nil
 					})
-					removeEmptySubdirs(dir)
+					removeEmptySilentDateDirs(filepath.Join(storageRoot, "silent"))
 				}
 
+				// Clean stale temp alert files in snapshots/
 				tempCutoff := time.Now().Add(-2 * time.Hour)
 				if entries, err := os.ReadDir("snapshots"); err == nil {
 					for _, e := range entries {
@@ -199,19 +192,20 @@ func StartAutoCleanup(saveDir, archiveRoot string, retentionDays int, onQuotaAle
 				}
 			}
 
-			diskCheckDir := saveDir
+			diskCheckDir := storageRoot
 			if _, err := os.Stat(diskCheckDir); err != nil {
 				diskCheckDir = "."
 			}
 			_, freeGB, totalGB := GetDiskUsage(diskCheckDir)
 			if totalGB > 0 && freeGB < minFreeGB {
-				freedFiles := freeOldestRecordings(saveDir, minFreeGB)
+				recordsDir := filepath.Join(storageRoot, "records")
+				freedFiles := freeOldestRecordings(recordsDir, diskCheckDir, minFreeGB)
 				_, newFreeGB, _ := GetDiskUsage(diskCheckDir)
 				log.Printf("⚠️ محافظت اضطراری دیسک: فضای آزاد %.1fGB بود؛ %d فایل قدیمی MKV پاک شد (فضای جدید: %.1fGB).", freeGB, freedFiles, newFreeGB)
 
 				if onQuotaAlert != nil && time.Since(lastQuotaAlert) > 6*time.Hour {
 					lastQuotaAlert = time.Now()
-					onQuotaAlert(fmt.Sprintf("⚠️ هشدار فضای هارد: فضای آزاد به %.1f گیگابایت رسید! سیستم به صورت خودکار %d فایل ضبط قدیمی را پاک کرد (فضای آزاد فعلی: %.1f گیگابایت).", freeGB, freedFiles, newFreeGB))
+					onQuotaAlert(fmt.Sprintf("⚠️ هشدار فضای هارد: فضای آزاد به %.1f گیگابایت رسید! سیستم خودکار %d فایل ضبط قدیمی را پاک کرد (فضای آزاد فعلی: %.1f گیگابایت).", freeGB, freedFiles, newFreeGB))
 				}
 			}
 
@@ -220,13 +214,13 @@ func StartAutoCleanup(saveDir, archiveRoot string, retentionDays int, onQuotaAle
 	}()
 }
 
-func freeOldestRecordings(saveDir string, targetFreeGB float64) int {
+func freeOldestRecordings(recordsDir, diskCheckDir string, targetFreeGB float64) int {
 	type fileEntry struct {
 		path    string
 		modTime time.Time
 	}
 	var mkvs []fileEntry
-	entries, err := os.ReadDir(saveDir)
+	entries, err := os.ReadDir(recordsDir)
 	if err != nil {
 		return 0
 	}
@@ -235,12 +229,11 @@ func freeOldestRecordings(saveDir string, targetFreeGB float64) int {
 			continue
 		}
 		if info, err := e.Info(); err == nil {
-			// Skip the most recent active file being written (< 20 min old)
 			if time.Since(info.ModTime()) < 20*time.Minute {
 				continue
 			}
 			mkvs = append(mkvs, fileEntry{
-				path:    filepath.Join(saveDir, e.Name()),
+				path:    filepath.Join(recordsDir, e.Name()),
 				modTime: info.ModTime(),
 			})
 		}
@@ -255,7 +248,7 @@ func freeOldestRecordings(saveDir string, targetFreeGB float64) int {
 		if os.Remove(f.path) == nil {
 			removed++
 		}
-		_, freeGB, _ := GetDiskUsage(saveDir)
+		_, freeGB, _ := GetDiskUsage(diskCheckDir)
 		if freeGB >= targetFreeGB+1.0 {
 			break
 		}
@@ -263,16 +256,16 @@ func freeOldestRecordings(saveDir string, targetFreeGB float64) int {
 	return removed
 }
 
-func removeEmptySubdirs(root string) {
-	entries, err := os.ReadDir(root)
+func removeEmptySilentDateDirs(silentDir string) {
+	entries, err := os.ReadDir(silentDir)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		if !e.IsDir() || e.Name() == "records" || e.Name() == "sounds" {
+		if !e.IsDir() {
 			continue
 		}
-		subPath := filepath.Join(root, e.Name())
+		subPath := filepath.Join(silentDir, e.Name())
 		subEntries, err := os.ReadDir(subPath)
 		if err == nil && len(subEntries) == 0 {
 			_ = os.Remove(subPath)

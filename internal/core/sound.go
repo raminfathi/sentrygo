@@ -240,7 +240,7 @@ func (s *SoundMonitor) listenLoop(parentCtx context.Context) {
 }
 
 func (s *SoundMonitor) captureAndNotify(peakDB float64) {
-	saveDir := filepath.Join("archive", "sounds")
+	saveDir := GetSoundsDir()
 	if err := os.MkdirAll(saveDir, 0755); err != nil {
 		return
 	}
