@@ -4,7 +4,28 @@
 A lightweight, self-hosted smart home security and NVR system written in Go — tailored for Hikvision IP cameras (tested on **DS-2CD1323G2-LIU** Smart Hybrid Light) and **Manjaro / Arch Linux** servers, with full **Telegram**, **Bale (Iranian Messenger)**, **FarazSMS / IranPayamak**, and **Real-Time Web Dashboard** integration.
 
 ---
+## 📸 Screenshots
 
+### Web Dashboard (Live View, Light Control & Health Bar)
+![SentryGo Live Dashboard](screenshots/dashboard-live.png)
+
+### Archive & Night Sound Playback
+![SentryGo Archive](screenshots/dashboard-archive.png)
+
+### System Settings
+![SentryGo Settings](screenshots/dashboard-settings.png)
+
+### Telegram & Bale Bot Controls
+<table>
+  <tr>
+    <td align="center"><b>Telegram Bot</b></td>
+    <td align="center"><b>Bale Bot</b></td>
+  </tr>
+  <tr>
+    <td><img src="screenshots/telegram-menu.png" width="320" alt="Telegram Control Panel" /></td>
+    <td><img src="screenshots/bale-menu.png" width="320" alt="Bale Control Panel" /></td>
+  </tr>
+</table>
 ## ✨ Key Features
 
 ### 🎥 Recording, Audio & Camera Control
